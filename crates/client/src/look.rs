@@ -42,8 +42,6 @@ fields! {
     flicker: 0.0, 0.5;
     chroma_aberration: 0.0, 12.0;
     grid_intensity: 0.0, 2.0;
-    disc_intensity: 0.0, 3.0;
-    cone_intensity: 0.0, 2.0;
     noise: 0.0, 0.3;
 }
 
@@ -54,7 +52,8 @@ pub fn to_ron(p: &HoloParams) -> String {
         .expect("in-memory encode cannot fail")
 }
 
-/// Missing fields take their defaults, so older saved text still loads.
+/// Missing fields take their defaults and unknown ones are skipped, so text
+/// saved by an older build still loads.
 pub fn from_ron(text: &str) -> Option<HoloParams> {
     ron::from_str(text).ok()
 }
@@ -78,6 +77,13 @@ mod tests {
             );
             assert_eq!(from_ron(&text), Some(p), "{}", f.name);
         }
+    }
+
+    #[test]
+    fn a_look_saved_with_the_projector_fields_still_loads() {
+        let old = "(hue: 0.3, grid_intensity: 0.5, disc_intensity: 1.0, cone_intensity: 0.35)";
+        let p = from_ron(old).expect("old text loads");
+        assert_eq!((p.hue, p.grid_intensity), (0.3, 0.5));
     }
 
     #[test]

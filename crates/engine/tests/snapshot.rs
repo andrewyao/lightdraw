@@ -155,7 +155,6 @@ fn a_cylinder_glows_at_its_rim_more_than_at_its_centre() {
         side_camera(mid),
         &HoloParams {
             bloom_intensity: 0.0,
-            cone_intensity: 0.0,
             ..still()
         },
     );
@@ -209,14 +208,23 @@ fn time_alone_animates_the_frame() {
 }
 
 #[test]
-fn an_empty_page_lights_the_ground_under_the_view() {
-    let mut b = Builder::new();
-    b.page();
-    let camera = demo::showcase_camera();
-    let shot = Shot::take(&b, camera, &still());
-    let ground = DVec3::new(camera.target.x, camera.target.y, 0.0);
-    let lit = shot.luma(ground);
-    assert!(lit > 25.0, "the projector sits under the view: {lit}");
+fn the_hologram_throws_no_projector_light_round_a_shape() {
+    let b = one_shape(Profile::Rect, [-2, -2, 0], [4, 4, 4]);
+    let camera = side_camera(DVec3::new(0.0, 0.0, 2.0));
+    let shot = Shot::take(
+        &b,
+        camera,
+        &HoloParams {
+            bloom_intensity: 0.0,
+            ..still()
+        },
+    );
+    let sky = shot.luma(DVec3::new(0.0, 6.0, 1.0));
+    // Where the light cone rose on either side of the box.
+    for at in [DVec3::new(0.0, 3.3, 1.0), DVec3::new(0.0, -3.5, 2.0)] {
+        let l = shot.luma(at);
+        assert!((l - sky).abs() < 2.0, "background at {at}: {l} by {sky}");
+    }
 }
 
 #[test]
@@ -386,7 +394,7 @@ fn the_flat_style_draws_own_colours_without_glow() {
     let fill = luma(DVec3::new(2.0, 0.0, 1.0));
     assert!(edge > fill + 60.0, "a crisp outline: {edge} over {fill}");
     let ground = shot.luma(DVec3::new(-0.5, 4.5, 0.0));
-    assert!(ground < 20.0, "no projector disc or cone: {ground}");
+    assert!(ground < 20.0, "a dark ground: {ground}");
     let beside = shot.luma(DVec3::new(0.6, 0.5, 0.0));
     assert!(
         (beside - ground).abs() < 2.0,

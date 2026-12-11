@@ -35,8 +35,6 @@ pub struct HoloParams {
     /// Channel offset at the screen corners, in pixels at 1080 lines.
     pub chroma_aberration: f32,
     pub grid_intensity: f32,
-    pub disc_intensity: f32,
-    pub cone_intensity: f32,
     pub noise: f32,
     /// Seconds. Animates scanlines, flicker, and noise; nothing else.
     pub time: f32,
@@ -61,8 +59,6 @@ impl Default for HoloParams {
             flicker: 0.04,
             chroma_aberration: 3.0,
             grid_intensity: 0.35,
-            disc_intensity: 1.0,
-            cone_intensity: 0.35,
             noise: 0.035,
             time: 0.0,
         }
@@ -115,7 +111,6 @@ impl HoloParams {
                     flicker: 0.0,
                     chroma_aberration: 0.0,
                     grid_intensity: 0.3,
-                    cone_intensity: 0.12,
                     noise: 0.0,
                     ..base
                 },
@@ -133,8 +128,6 @@ impl HoloParams {
                     bloom_threshold: 0.4,
                     bloom_intensity: 1.6,
                     bloom_radius: 0.9,
-                    cone_intensity: 0.6,
-                    disc_intensity: 1.5,
                     ..base
                 },
             ),

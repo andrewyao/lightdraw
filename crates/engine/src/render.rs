@@ -1,15 +1,14 @@
 //! GPU side: meshes, pipelines, and the passes of a frame.
 //!
-//! Scene pass. The floor (lattice and projector disc), the light cone,
-//! faces, lines, label glyphs, and remote cursors all add light into an HDR
-//! target, so nothing is sorted.
+//! Scene pass. The floor lattice, faces, lines, label glyphs, and remote
+//! cursors all add light into an HDR target, so nothing is sorted.
 //! Post. A bright pass and downsample chain at half resolution and below,
 //! an additive upsample back up the chain, then one composite that adds the
 //! bloom, scanlines, flicker, noise, and aberration, and tonemaps to the
 //! output view.
 //!
-//! The flat style keeps the scene pass, minus the projector, and replaces
-//! the post chain with a plain encode. See `Style`.
+//! The flat style keeps the scene pass and replaces the post chain with a
+//! plain encode. See `Style`.
 //!
 //! Draws into any `TextureView`, so the browser surface and the offscreen
 //! path share every line here.
@@ -17,7 +16,7 @@
 use std::ops::Range;
 
 use doc::Rgba;
-use glam::{DVec3, Vec3, Vec4};
+use glam::{Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{Camera, ORTHO_REACH, Projection};
@@ -41,9 +40,8 @@ type MarkerInstance = [f32; 8];
 const MARKER_BYTES: u64 = std::mem::size_of::<MarkerInstance>() as u64;
 const GLYPH_BYTES: u64 = std::mem::size_of::<GlyphInstance>() as u64;
 const HOLO_BYTES: usize = std::mem::size_of::<HoloParams>();
-const GLOBALS_BYTES: usize = 16 * 4 + 4 * 4 * 4 + HOLO_BYTES;
-/// Matches CONE_SEGMENTS in shader.wgsl, six vertices a segment.
-const CONE_VERTICES: u32 = 64 * 6;
+/// WGSL rounds a uniform struct up to 16 bytes, and the binding must cover it.
+const GLOBALS_BYTES: usize = (16 * 4 + 3 * 4 * 4 + HOLO_BYTES).next_multiple_of(16);
 /// Half resolution down to 1/64.
 const BLOOM_LEVELS: usize = 6;
 const COMMON_WGSL: &str = include_str!("common.wgsl");
@@ -129,8 +127,8 @@ pub struct Pane<'a> {
 /// How a frame is shaded.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Style {
-    /// Projected light: rim, halos, bloom, scanlines, the projector disc
-    /// and cone, all in the look's hue family.
+    /// Projected light: rim, halos, bloom, and scanlines, all in the look's
+    /// hue family.
     #[default]
     Hologram,
     /// Plain fills and lines in the documents' own colours on a neutral
@@ -153,7 +151,6 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     floor: wgpu::RenderPipeline,
-    cone: wgpu::RenderPipeline,
     face: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     marker: wgpu::RenderPipeline,
@@ -284,7 +281,6 @@ impl Renderer {
             })
         };
         let floor = scene_pipeline("floor", "vs_floor", "fs_floor", &[], None, true, ADD);
-        let cone = scene_pipeline("cone", "vs_cone", "fs_cone", &[], None, false, ADD);
         let face_with = |blend| {
             scene_pipeline(
                 "face",
@@ -530,7 +526,6 @@ impl Renderer {
             globals,
             globals_group,
             floor,
-            cone,
             face,
             line,
             marker,
@@ -705,10 +700,6 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_pipeline(&self.floor);
             pass.draw(0..6, 0..1);
-            if list.bounds.is_some() && style == Style::Hologram {
-                pass.set_pipeline(&self.cone);
-                pass.draw(0..CONE_VERTICES, 0..1);
-            }
             match style {
                 Style::Hologram => {
                     // Light adds, so batch order is free: each batch whole.
@@ -958,9 +949,8 @@ fn marker_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
 /// The grid is a square centred on the lattice point nearest the eye in its
 /// plane, rounded to 10 cells so major lines stay put, and sized to the view
 /// distance. It lies on the ground, except that an orthographic flat view
-/// lies it square to its view. The projector sits on the ground
-/// under the page's bounds, wide enough to hold them, and its cone rises a
-/// little past the tallest thing on it.
+/// lies it square to its view. The volume's glow thins over a height a
+/// little past the tallest thing on the page.
 fn globals(frame: Frame<'_>, size: [u32; 2]) -> Vec<u8> {
     let camera = frame.camera;
     let style = frame.style;
@@ -981,15 +971,10 @@ fn globals(frame: Frame<'_>, size: [u32; 2]) -> Vec<u8> {
     let mut centre = (eye / 10.0).floor() * 10.0;
     centre[normal] = offset;
     let half = (camera.distance * 6.0).clamp(60.0, 5000.0) as f32;
-    let (stage, radius, height) = match frame.list.bounds {
-        Some((lo, hi)) => {
-            let mid = (lo + hi) / 2.0;
-            let radius = ((hi - lo).truncate().length() / 2.0) * 1.05 + 1.0;
-            let height = hi.z.max(1.0) * 1.3 + 1.0;
-            (DVec3::new(mid.x, mid.y, 0.0), radius, height)
-        }
-        None => (DVec3::new(camera.target.x, camera.target.y, 0.0), 6.0, 0.0),
-    };
+    let height = frame
+        .list
+        .bounds
+        .map_or(0.0, |(_, hi)| hi.z.max(1.0) * 1.3 + 1.0);
 
     let mut out = Vec::with_capacity(GLOBALS_BYTES);
     let vp = camera.relative_view_projection(size).to_cols_array();
@@ -998,8 +983,6 @@ fn globals(frame: Frame<'_>, size: [u32; 2]) -> Vec<u8> {
     out.extend_from_slice(bytemuck::cast_slice(&viewport));
     let grid = Vec4::from(((centre - eye).as_vec3(), half));
     out.extend_from_slice(bytemuck::cast_slice(&grid.to_array()));
-    let stage = Vec4::from(((stage - eye).as_vec3(), radius as f32));
-    out.extend_from_slice(bytemuck::cast_slice(&stage.to_array()));
     let flat = f32::from(u8::from(style == Style::Flat));
     out.extend_from_slice(bytemuck::cast_slice(&[
         height as f32,
@@ -1008,6 +991,6 @@ fn globals(frame: Frame<'_>, size: [u32; 2]) -> Vec<u8> {
         normal as f32,
     ]));
     out.extend_from_slice(bytemuck::bytes_of(frame.holo));
-    debug_assert_eq!(out.len(), GLOBALS_BYTES);
+    out.resize(GLOBALS_BYTES, 0);
     out
 }

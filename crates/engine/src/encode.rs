@@ -54,7 +54,7 @@ pub struct DrawList {
     /// style draws these.
     pub edges: Vec<Instance>,
     /// World bounds of the whole page, not just what is visible, so the
-    /// projector stays put as the camera moves.
+    /// volume's glow holds still as the camera moves.
     pub bounds: Option<(DVec3, DVec3)>,
     /// Label glyphs big enough on screen to read.
     pub glyphs: Vec<GlyphInstance>,

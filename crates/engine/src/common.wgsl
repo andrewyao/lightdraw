@@ -19,8 +19,6 @@ struct Holo {
     flicker: f32,
     chroma_aberration: f32,
     grid_intensity: f32,
-    disc_intensity: f32,
-    cone_intensity: f32,
     noise: f32,
     time: f32,
 };
@@ -32,18 +30,17 @@ struct Globals {
     // xyz: grid centre relative to the eye, on a multiple of 10 cells.
     // w: half the grid's width.
     grid: vec4<f32>,
-    // xyz: projector centre on the ground, relative to the eye. w: radius.
-    stage: vec4<f32>,
-    // x: cone height. y: ground height in world cells. z: 1 for the flat
-    // style, 0 for the hologram. w: the axis normal to the grid, 0 1 or 2.
-    stage2: vec4<f32>,
+    // x: height the volume's glow thins over. y: ground height in world
+    // cells. z: 1 for the flat style, 0 for the hologram. w: the axis normal
+    // to the grid, 0 1 or 2.
+    volume: vec4<f32>,
     holo: Holo,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 
 fn flat() -> bool {
-    return g.stage2.z > 0.5;
+    return g.volume.z > 0.5;
 }
 
 fn hsv2rgb(c: vec3<f32>) -> vec3<f32> {

@@ -62,10 +62,9 @@ fn edge_px(e: vec4<f32>) -> f32 {
     return min(min(d.x, d.y), min(d.z, d.w));
 }
 
-// Light projected into the volume is strongest near the projector and
-// thins toward the top.
+// Light in the volume is strongest near the ground and thins toward the top.
 fn height_falloff(rel_z: f32) -> f32 {
-    let h = (rel_z + g.eye.x - g.stage2.y) / max(g.stage2.x, 1.0);
+    let h = (rel_z + g.eye.x - g.volume.y) / max(g.volume.x, 1.0);
     return mix(1.0, 0.45, clamp(h, 0.0, 1.0));
 }
 
@@ -144,9 +143,9 @@ fn vs_floor(@builtin(vertex_index) vi: u32) -> FloorOut {
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
     );
     let local = corners[vi] * g.grid.w;
-    // The grid's plane is normal to axis stage2.w; grid.xyz already sits on it.
+    // The grid's plane is normal to axis volume.w; grid.xyz already sits on it.
     var p = vec3<f32>(local, 0.0);
-    let normal = u32(g.stage2.w + 0.5);
+    let normal = u32(g.volume.w + 0.5);
     if normal == 0u {
         p = vec3<f32>(0.0, local.x, local.y);
     } else if normal == 1u {
@@ -164,11 +163,6 @@ fn grid_line(coord: vec2<f32>) -> f32 {
     return 1.0 - min(min(d.x, d.y), 1.0);
 }
 
-// A thin ring at radius r, antialiased in pixels.
-fn ring(r: f32, at: f32, width_px: f32) -> f32 {
-    return 1.0 - smoothstep(0.0, width_px, abs(r - at) / max(fwidth(r), 1e-6));
-}
-
 // Flat style: a neutral lattice, even everywhere.
 const FLAT_MINOR: f32 = 0.012;
 const FLAT_MAJOR: f32 = 0.035;
@@ -183,82 +177,13 @@ fn fs_floor(i: FloorOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(max(minor * FLAT_MINOR, major * FLAT_MAJOR)), 1.0);
     }
     let tint = hsv2rgb(vec3<f32>(h.hue, h.saturation, 1.0));
-    let to_stage = g.grid.xy + i.local - g.stage.xy;
-    let radius = g.stage.w;
-    let r = length(to_stage) / radius;
-
-    // The lattice is light the projector throws on the ground: brightest
-    // round the disc, gone a few radii out, and thinning toward the horizon.
+    // The lattice thins toward the horizon.
     let density = max(fwidth(i.local).x, fwidth(i.local).y);
     let minor = grid_line(i.local) * (1.0 - smoothstep(0.1, 0.35, density));
     let major = grid_line(i.local / 10.0);
     let horizon = 1.0 - smoothstep(0.3 * g.grid.w, g.grid.w, length(i.local));
-    let spill = exp(-max(r - 1.0, 0.0) * 2.2);
-    let lattice = max(minor * 0.2, major * 0.55) * horizon * (0.03 + 0.97 * spill);
-
-    // The projector disc: a hot rim, a dashed outer ring turning slowly,
-    // faint rings inside, and a glow pooled at its centre.
-    let angle = atan2(to_stage.y, to_stage.x) / 6.2831853;
-    let dashes = step(0.5, fract(angle * 48.0 + h.time * 0.25));
-    let inner = smoothstep(1.0, 0.0, r);
-    let rings = 0.5 + 0.5 * cos(r * 6.2831853 * 6.0);
-    var disc = ring(r, 1.0, 1.6) * 1.8
-        + ring(r, 1.08, 1.0) * dashes * 1.2
-        + ring(r, 0.72, 1.0) * 0.5
-        + inner * (0.05 + 0.08 * rings)
-        + exp(-r * r * 9.0) * 0.5;
-    disc *= step(r, 1.2);
-
-    let c = tint * (lattice * h.grid_intensity + disc * h.disc_intensity);
-    return vec4<f32>(c, 1.0);
-}
-
-const CONE_SEGMENTS: u32 = 64u;
-
-struct ConeOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) rel: vec3<f32>,
-    @location(1) nrm: vec3<f32>,
-    // 0 at the disc, 1 at the top.
-    @location(2) up: f32,
-    @location(3) around: f32,
-};
-
-// The light rising off the disc: an open, slightly widening tube drawn
-// from both sides.
-@vertex
-fn vs_cone(@builtin(vertex_index) vi: u32) -> ConeOut {
-    var quad = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
-    );
-    let q = quad[vi % 6u];
-    let around = (f32(vi / 6u) + q.x) / f32(CONE_SEGMENTS);
-    let a = around * 6.2831853;
-    let dir = vec2<f32>(cos(a), sin(a));
-    let radius = g.stage.w * (1.0 + 0.12 * q.y);
-    let rel = g.stage.xyz + vec3<f32>(dir * radius, q.y * g.stage2.x);
-    var o: ConeOut;
-    o.clip = g.view_proj * vec4<f32>(rel, 1.0);
-    o.rel = rel;
-    o.nrm = vec3<f32>(dir, -0.12);
-    o.up = q.y;
-    o.around = around;
-    return o;
-}
-
-@fragment
-fn fs_cone(i: ConeOut) -> @location(0) vec4<f32> {
-    let h = g.holo;
-    let tint = hsv2rgb(vec3<f32>(h.hue, h.saturation, 1.0));
-    // Light seen through more of the volume where the view meets the tube
-    // head-on, and soft where it grazes.
-    let thickness = abs(dot(normalize(i.nrm), normalize(-i.rel)));
-    let fade = pow(1.0 - i.up, 3.0);
-    let streaks = 0.85 + 0.15 * sin(i.around * 6.2831853 * 23.0)
-        * sin(i.around * 6.2831853 * 7.0 + 1.3);
-    let c = tint * thickness * fade * streaks * h.cone_intensity * 0.8;
-    return vec4<f32>(c, 1.0);
+    let lattice = max(minor * 0.2, major * 0.55) * horizon;
+    return vec4<f32>(tint * lattice * h.grid_intensity, 1.0);
 }
 
 struct MarkerIn {
