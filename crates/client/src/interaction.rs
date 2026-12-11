@@ -334,9 +334,11 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
             Mode::Panning { last: p.px }
         }
         (Mode::Idle, Event::Down(Button::Primary, p)) if tool == Tool::Erase => {
-            erase(&p, Vec::new(), &mut selection, &mut out)
+            erase(&p, cx.doc, Vec::new(), &mut selection, &mut out)
         }
-        (Mode::Erasing { erased }, Event::Move(p)) => erase(&p, erased, &mut selection, &mut out),
+        (Mode::Erasing { erased }, Event::Move(p)) => {
+            erase(&p, cx.doc, erased, &mut selection, &mut out)
+        }
         (Mode::Erasing { .. }, Event::Up(_)) => Mode::Idle,
         (Mode::Idle, Event::Down(Button::Primary, p)) => {
             let placed = match tool {
@@ -736,14 +738,23 @@ fn wrote(mode: &Mode) -> bool {
 }
 
 /// Deletes what the pointer is over, unless this gesture already did. An
-/// instance part erases its whole instance, as selecting it would.
+/// instance part erases its whole instance, as selecting it would. A hit on
+/// a container itself (empty space inside a frame, component, or instance)
+/// erases nothing, so sweeping between shapes cannot take their frame.
 fn erase(
     p: &Pointer,
+    doc: &Doc,
     mut erased: Vec<NodeId>,
     selection: &mut Vec<NodeId>,
     out: &mut Vec<Command>,
 ) -> Mode {
-    if let Some(node) = p.hit.as_ref().map(|h| h.id.selects()).or(p.link)
+    let solid = p.hit.as_ref().filter(|h| {
+        !matches!(
+            doc.kind(h.id.node),
+            Some(Kind::Frame | Kind::Component | Kind::Instance)
+        )
+    });
+    if let Some(node) = p.link.or(solid.map(|h| h.id.selects()))
         && !erased.contains(&node)
     {
         out.push(Command::Doc(DocOp::Delete(vec![node])));
@@ -2368,6 +2379,21 @@ mod tests {
                 Event::Down(Button::Primary, above(-3.0, -3.0)),
                 Event::Up(above(-3.0, -3.0)),
             ],
+        );
+        assert!(cmds.is_empty(), "{cmds:?}");
+    }
+
+    #[test]
+    fn erasing_empty_space_inside_a_frame_keeps_the_frame() {
+        let mut b = Builder::new();
+        let page = b.page();
+        let frame = b.frame(page, [0, 0, 0], [10, 10, 0]);
+        let down = hitting(above(5.0, 5.0), frame, DVec3::Z, [5.0, 5.0, 0.0]);
+        let (_, cmds) = run(
+            &b,
+            Tool::Erase,
+            State::default(),
+            vec![Event::Down(Button::Primary, down.clone()), Event::Up(down)],
         );
         assert!(cmds.is_empty(), "{cmds:?}");
     }
