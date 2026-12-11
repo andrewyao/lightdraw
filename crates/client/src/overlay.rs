@@ -36,6 +36,9 @@ pub struct Frame<'a> {
     pub peers: Vec<(u32, &'a Presence)>,
     pub floors: Option<Floors>,
     pub sight: Sight,
+    /// CSS pixels of the pane's left edge under page chrome. Labels start
+    /// past it.
+    pub inset: f64,
 }
 
 pub fn world(doc: &Doc, node: NodeId) -> Option<CellBox> {
@@ -423,7 +426,7 @@ pub fn svg(f: &Frame) -> String {
                 r#"<line class="ground" x1="0" y1="{y:.1}" x2="{}" y2="{y:.1}" style="stroke: rgba(170,235,255,0.75); stroke-width: {}"/><text x="{:.1}" y="{:.1}" style="fill: rgba(170,235,255,0.85); {font}">ground</text>"#,
                 f.size[0],
                 1.5 * w,
-                8.0 * w,
+                (f.inset + 8.0) * w,
                 y - 5.0 * w,
             );
         }
@@ -835,6 +838,7 @@ mod tests {
             peers: Vec::new(),
             floors: None,
             sight,
+            inset: 0.0,
         });
         let ground = camera.project(DVec3::new(0.0, 0.0, 0.0), size).unwrap()[1];
         out.replace(&format!("{ground:.1}"), "GROUND_Y")

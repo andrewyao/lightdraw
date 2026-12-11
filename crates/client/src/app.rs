@@ -286,6 +286,7 @@ pub fn App() -> impl IntoView {
             <div node_ref=overlay class="overlay"></div>
             <TextEditor sv ui/>
             <Toolbar sv ui/>
+            <ShapePalette sv ui/>
             <aside class="room" data-testid="room">
                 <div>
                     <b>{format!("#{room}")}</b>
@@ -399,12 +400,6 @@ fn Toolbar(sv: Sv, ui: Ui) -> impl IntoView {
                     <ToolButtons sv ui tools=&EDIT_TOOLS/>
                 </div>
             </div>
-            <div class="group" data-testid="group-shapes">
-                <span class="caption">"Shapes"</span>
-                <div class="row">
-                    <ToolButtons sv ui tools=&SHAPE_TOOLS/>
-                </div>
-            </div>
             <div class="group" data-testid="group-connect">
                 <span class="caption">"Connect"</span>
                 <div class="row">
@@ -472,6 +467,48 @@ fn ToolButtons(sv: Sv, ui: Ui, tools: &'static [ToolKey]) -> impl IntoView {
             }
         })
         .collect_view()
+}
+
+/// The shape tools as a column of icons pinned to the left edge.
+#[component]
+fn ShapePalette(sv: Sv, ui: Ui) -> impl IntoView {
+    let buttons = SHAPE_TOOLS
+        .iter()
+        .map(|&(t, label, k)| {
+            let Tool::Draw(profile) = t else {
+                unreachable!("SHAPE_TOOLS holds only draw tools")
+            };
+            view! {
+                <button
+                    class:on=move || ui.tool.get() == t
+                    style:display=move || (!available(t, ui.layout.get())).then_some("none")
+                    title=format!("{label} ({k})")
+                    aria-label=label
+                    on:click=move |_| act(sv, |ed| ed.set_tool(t))
+                >
+                    <svg viewBox="0 0 20 20" inner_html=shape_icon(profile)></svg>
+                    <kbd>{k}</kbd>
+                </button>
+            }
+        })
+        .collect_view();
+    view! { <nav class="palette" data-testid="palette">{buttons}</nav> }
+}
+
+/// SVG outline of a profile in a 20 by 20 box, drawn in the button's colour.
+fn shape_icon(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Rect => r#"<rect x="3" y="5" width="14" height="10"/>"#,
+        Profile::Diamond => r#"<polygon points="10,2.5 17.5,10 10,17.5 2.5,10"/>"#,
+        Profile::Ellipse => r#"<ellipse cx="10" cy="10" rx="7.5" ry="5.5"/>"#,
+        Profile::Hexagon => {
+            r#"<polygon points="2.5,10 6.2,3.5 13.8,3.5 17.5,10 13.8,16.5 6.2,16.5"/>"#
+        }
+        Profile::Triangle => r#"<polygon points="10,3 17.5,16.5 2.5,16.5"/>"#,
+        Profile::Sphere => {
+            r#"<circle cx="10" cy="10" r="7.5"/><path d="M2.5,10 A7.5,2.6 0 0 0 17.5,10"/><path d="M2.5,10 A7.5,2.6 0 0 1 17.5,10" stroke-dasharray="1.5 1.5" opacity="0.5"/>"#
+        }
+    }
 }
 
 #[component]

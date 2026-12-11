@@ -2375,7 +2375,12 @@ mod tests {
     #[test]
     fn escape_puts_the_eraser_down() {
         let b = Builder::new();
-        let (_, cmds) = run(&b, Tool::Erase, State::default(), vec![Event::Key(Key::Escape)]);
+        let (_, cmds) = run(
+            &b,
+            Tool::Erase,
+            State::default(),
+            vec![Event::Key(Key::Escape)],
+        );
         assert_eq!(cmds, vec![Command::UseTool(Tool::Select)]);
     }
 }

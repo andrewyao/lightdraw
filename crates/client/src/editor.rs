@@ -718,8 +718,10 @@ impl Editor {
             })
             .unwrap_or_default();
         let quad = self.layout == Layout::Quad;
+        let [palette, toolbar] = chrome_edges();
         let mut html = String::new();
         for (sight, camera, [x, y, w, h]) in panes {
+            let inset = if *x == 0 { palette } else { 0.0 };
             let body = overlay::svg(&overlay::Frame {
                 doc: self.doc(),
                 scene: &self.scene,
@@ -732,9 +734,13 @@ impl Editor {
                 peers: peers.clone(),
                 floors: self.floors,
                 sight: *sight,
+                inset,
             });
             let d = self.dpr;
             let (fw, fh) = (f64::from(*w), f64::from(*h));
+            // Labels clear the palette and toolbar that sit over the page's
+            // left and top edges.
+            let label = [inset + 10.0, if *y == 0 { toolbar + 20.0 } else { 20.0 }];
             let border = if quad {
                 format!(
                     r#"<rect x="0" y="0" width="{fw}" height="{fh}" style="fill: none; stroke: rgba(120,220,255,0.35); stroke-width: {}"/>"#,
@@ -750,8 +756,8 @@ impl Editor {
                 f64::from(*y) / d,
                 fw / d,
                 fh / d,
-                10.0 * d,
-                20.0 * d,
+                label[0] * d,
+                label[1] * d,
                 12.0 * d,
                 sight.label(),
             );
@@ -790,6 +796,20 @@ impl Editor {
 /// Push/pull only makes sense with depth to pull into.
 pub fn available(tool: Tool, layout: Layout) -> bool {
     tool != Tool::PushPull || layout.has_orbit()
+}
+
+/// CSS pixels: the palette's right edge and the toolbar's bottom edge.
+fn chrome_edges() -> [f64; 2] {
+    let doc = web_sys::window().and_then(|w| w.document());
+    let rect = |sel: &str| {
+        doc.as_ref()
+            .and_then(|d| d.query_selector(sel).ok().flatten())
+            .map(|e| e.get_bounding_client_rect())
+    };
+    [
+        rect(".palette").map_or(0.0, |r| r.right()),
+        rect(".toolbar").map_or(0.0, |r| r.bottom()),
+    ]
 }
 
 /// The resize cursor whose diagonal runs the way `h` sits from its box's
