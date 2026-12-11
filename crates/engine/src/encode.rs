@@ -43,8 +43,8 @@ const AXIS_Z: f32 = 2.0;
 /// Everything one frame draws. Reused across frames to keep allocations.
 #[derive(Debug, Default)]
 pub struct DrawList {
-    /// Faces, one array per profile in `mesh::PROFILES` order.
-    pub solids: [Vec<Instance>; 4],
+    /// Faces, one array per mesh in `mesh::OUTLINES` order.
+    pub solids: [Vec<Instance>; mesh::MESHES],
     /// Outlines of groups and text, and connector segments. Drawn as thin
     /// emissive boxes with the rect mesh, in their own pass so the hologram
     /// look can draw edges differently.
@@ -117,33 +117,21 @@ impl DrawList {
         }
     }
 
-    fn lens(&self) -> [usize; 7] {
-        let s = &self.solids;
-        [
-            s[0].len(),
-            s[1].len(),
-            s[2].len(),
-            s[3].len(),
-            self.lines.len(),
-            self.edges.len(),
-            self.glyphs.len(),
-        ]
+    fn lens(&self) -> [usize; BATCHES] {
+        std::array::from_fn(|i| match batch(i) {
+            Batch::Solid(k) => self.solids[k].len(),
+            Batch::Line => self.lines.len(),
+            Batch::Edge => self.edges.len(),
+            Batch::Glyph => self.glyphs.len(),
+        })
     }
 
     /// Appends a run for each batch that grew since `before`, merging with
     /// the last run when it continues it.
-    fn mark(&mut self, before: [usize; 7]) {
+    fn mark(&mut self, before: [usize; BATCHES]) {
         let after = self.lens();
-        let batches = [
-            Batch::Solid(0),
-            Batch::Solid(1),
-            Batch::Solid(2),
-            Batch::Solid(3),
-            Batch::Line,
-            Batch::Edge,
-            Batch::Glyph,
-        ];
-        for ((batch, from), to) in batches.into_iter().zip(before).zip(after) {
+        for ((i, from), to) in before.into_iter().enumerate().zip(after) {
+            let batch = batch(i);
             if from == to {
                 continue;
             }
@@ -188,17 +176,13 @@ impl DrawList {
         {
             match &e.look {
                 Look::Solid { profile, axis } => {
+                    let mesh = mesh::index(*profile, *axis);
                     let axis = match axis {
                         doc::Axis::X => AXIS_X,
                         doc::Axis::Y => AXIS_Y,
                         doc::Axis::Z => AXIS_Z,
                     };
-                    self.solids[mesh::index(*profile)].push(instance(
-                        e.min - eye,
-                        axis,
-                        e.max - e.min,
-                        &e.shade,
-                    ));
+                    self.solids[mesh].push(instance(e.min - eye, axis, e.max - e.min, &e.shade));
                 }
                 Look::Group | Look::Text => {
                     outline(&mut self.lines, e.min, e.max, eye, &line(e.shade.stroke));
@@ -214,6 +198,18 @@ impl DrawList {
                 }
             }
         }
+    }
+}
+
+const BATCHES: usize = mesh::MESHES + 3;
+
+/// The batch at position `i` of `DrawList::lens`.
+fn batch(i: usize) -> Batch {
+    match i.checked_sub(mesh::MESHES) {
+        None => Batch::Solid(i),
+        Some(0) => Batch::Line,
+        Some(1) => Batch::Edge,
+        Some(_) => Batch::Glyph,
     }
 }
 
@@ -478,7 +474,7 @@ mod tests {
         let scene = Scene::build(b.doc(), page);
         let mut list = DrawList::default();
         list.encode(&scene, &Camera::default(), [800, 600]);
-        let fills: Vec<[bool; 2]> = list.solids[mesh::index(Profile::Rect)]
+        let fills: Vec<[bool; 2]> = list.solids[mesh::index(Profile::Rect, Axis::Z)]
             .iter()
             .map(|i| [i[8] > 0.5, i[9] > 0.5])
             .collect();
@@ -507,7 +503,7 @@ mod tests {
         cam.snap(crate::View::Front);
         let mut list = DrawList::default();
         list.encode(&scene, &cam, [800, 600]);
-        let fills: Vec<[bool; 2]> = list.solids[mesh::index(Profile::Rect)]
+        let fills: Vec<[bool; 2]> = list.solids[mesh::index(Profile::Rect, Axis::Z)]
             .iter()
             .map(|i| [i[8] > 0.5, i[9] > 0.5])
             .collect();
@@ -547,7 +543,7 @@ mod tests {
         let mut list = DrawList::default();
         list.encode(&scene, &cam, [800, 600]);
         let counts: Vec<usize> = list.solids.iter().map(Vec::len).collect();
-        assert_eq!(counts, vec![0, 1, 0, 1]);
+        assert_eq!(counts, vec![0, 1, 0, 1, 0, 0]);
         assert_eq!(list.solids[3][0][3], AXIS_Y);
         assert_eq!(list.lines.len(), 12);
     }

@@ -7,7 +7,9 @@
 //! not its fan spokes, and a cylinder's rims, not the seams between its side
 //! quads. A coordinate held at 1 across a triangle marks no edge.
 
-use doc::Profile;
+use doc::{Axis, Profile};
+
+use crate::pick::frame_axes;
 
 /// Position, normal (both in (u, v, w)), then edge coordinates.
 pub type Vertex = [f32; 10];
@@ -18,30 +20,64 @@ pub struct MeshData {
     pub indices: Vec<u16>,
 }
 
-pub const PROFILES: [Profile; 4] = [
-    Profile::Rect,
-    Profile::Ellipse,
-    Profile::Diamond,
-    Profile::Hexagon,
+/// The outline a profile extrudes. A triangle points along the second
+/// in-plane world axis, which is the profile frame's v on every axis but Y,
+/// whose frame puts world z on u; that one gets its own outline.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Outline {
+    Rect,
+    Ellipse,
+    Diamond,
+    Hexagon,
+    /// Apex at the middle of the high v edge.
+    Triangle,
+    /// Apex at the middle of the high u edge.
+    TriangleU,
+}
+
+/// Every outline, in mesh and `DrawList::solids` order.
+pub const OUTLINES: [Outline; 6] = [
+    Outline::Rect,
+    Outline::Ellipse,
+    Outline::Diamond,
+    Outline::Hexagon,
+    Outline::Triangle,
+    Outline::TriangleU,
 ];
 
-pub fn index(p: Profile) -> usize {
-    match p {
-        Profile::Rect => 0,
-        Profile::Ellipse => 1,
-        Profile::Diamond => 2,
-        Profile::Hexagon => 3,
+pub const MESHES: usize = OUTLINES.len();
+
+impl Outline {
+    pub fn of(p: Profile, axis: Axis) -> Outline {
+        match p {
+            Profile::Rect => Outline::Rect,
+            Profile::Ellipse => Outline::Ellipse,
+            Profile::Diamond => Outline::Diamond,
+            Profile::Hexagon => Outline::Hexagon,
+            Profile::Triangle if frame_axes(axis)[0] == 2 => Outline::TriangleU,
+            Profile::Triangle => Outline::Triangle,
+        }
     }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+pub fn index(p: Profile, axis: Axis) -> usize {
+    Outline::of(p, axis).index()
 }
 
 const ELLIPSE_SEGMENTS: usize = 48;
 
 /// Counter-clockwise seen from +w, in [-1, 1]^2. Matches `pick::sides`.
-fn outline(p: Profile) -> Vec<[f32; 2]> {
+fn outline(p: Outline) -> Vec<[f32; 2]> {
     match p {
-        Profile::Rect => vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
-        Profile::Diamond => vec![[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]],
-        Profile::Hexagon => vec![
+        Outline::Rect => vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+        Outline::Diamond => vec![[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]],
+        Outline::Triangle => vec![[-1.0, -1.0], [1.0, -1.0], [0.0, 1.0]],
+        Outline::TriangleU => vec![[-1.0, -1.0], [1.0, 0.0], [-1.0, 1.0]],
+        Outline::Hexagon => vec![
             [-0.5, -1.0],
             [0.5, -1.0],
             [1.0, 0.0],
@@ -49,7 +85,7 @@ fn outline(p: Profile) -> Vec<[f32; 2]> {
             [-0.5, 1.0],
             [-1.0, 0.0],
         ],
-        Profile::Ellipse => (0..ELLIPSE_SEGMENTS)
+        Outline::Ellipse => (0..ELLIPSE_SEGMENTS)
             .map(|i| {
                 let a = i as f32 / ELLIPSE_SEGMENTS as f32 * std::f32::consts::TAU;
                 [a.cos(), a.sin()]
@@ -58,9 +94,9 @@ fn outline(p: Profile) -> Vec<[f32; 2]> {
     }
 }
 
-pub fn build(p: Profile) -> MeshData {
+pub fn build(p: Outline) -> MeshData {
     let ring = outline(p);
-    let smooth = p == Profile::Ellipse;
+    let smooth = p == Outline::Ellipse;
     let unit = |q: [f32; 2]| [(q[0] + 1.0) / 2.0, (q[1] + 1.0) / 2.0];
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
@@ -117,7 +153,7 @@ mod tests {
     /// normal points the same way as the vertex normals.
     #[test]
     fn every_triangle_faces_outward() {
-        for p in PROFILES {
+        for p in OUTLINES {
             let m = build(p);
             for t in m.indices.chunks(3) {
                 let v = |i: u16| glam::Vec3::from_slice(&m.vertices[i as usize][..3]);
@@ -132,7 +168,7 @@ mod tests {
     /// vertical creases; the cylinder's side seams stay dark.
     #[test]
     fn edge_coordinates_vanish_on_true_edges_only() {
-        for p in PROFILES {
+        for p in OUTLINES {
             let m = build(p);
             let on_edge = |v: &&Vertex| v[6..].contains(&0.0);
             let is_cap = |v: &&Vertex| v[5] != 0.0;
@@ -147,7 +183,7 @@ mod tests {
                 .iter()
                 .filter(|v| !is_cap(v) && (v[6] == 0.0 || v[7] == 0.0))
                 .count();
-            assert_eq!(creases > 0, p != Profile::Ellipse, "{p:?} creases");
+            assert_eq!(creases > 0, p != Outline::Ellipse, "{p:?} creases");
         }
     }
 }

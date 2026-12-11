@@ -625,3 +625,81 @@ fn a_flat_front_view_shows_shapes_behind_the_plane_through_the_origin() {
         [r, g, bl]
     );
 }
+
+/// A flat orthographic view from `view` onto `target`, drawn headless.
+fn flat_view(b: &Builder, view: engine::View, target: DVec3, distance: f64) -> Shot {
+    let page = b.doc().children(doc::NodeId::ROOT).next().unwrap();
+    let scene = engine::Scene::build(b.doc(), page);
+    let mut camera = Camera {
+        target,
+        distance,
+        projection: Projection::Orthographic,
+        ..Camera::default()
+    };
+    camera.snap(view);
+    let mut off = engine::Offscreen::new(SIZE).unwrap();
+    let mut list = engine::DrawList::default();
+    list.encode(&scene, &camera, SIZE);
+    off.draw(&list, &camera, engine::Style::Flat, &HoloParams::default());
+    Shot {
+        px: off.read(),
+        camera,
+    }
+}
+
+fn is_fill(rgb: [u8; 3]) -> bool {
+    rgb[0] > 200 && rgb[1] < 90 && rgb[2] < 90
+}
+
+#[test]
+fn a_flat_view_fills_a_triangle_with_its_apex_up_and_its_top_corners_empty() {
+    let red = [255, 40, 40, 255];
+    for (view, axis, at, size, target) in [
+        (
+            engine::View::Top,
+            Axis::Z,
+            [-3, -3, 0],
+            [6, 6, 0],
+            DVec3::ZERO,
+        ),
+        (
+            engine::View::Front,
+            Axis::Y,
+            [-3, 0, 0],
+            [6, 0, 6],
+            DVec3::new(0.0, 0.0, 3.0),
+        ),
+    ] {
+        let mut b = Builder::new();
+        let page = b.page();
+        b.shape(page, Profile::Triangle, axis, at, size, red);
+        let shot = flat_view(&b, view, target, 8.0);
+        let (lo, hi) = (
+            DVec3::new(at[0].into(), at[1].into(), at[2].into()),
+            DVec3::new(
+                f64::from(at[0]) + f64::from(size[0]),
+                f64::from(at[1]) + f64::from(size[1]),
+                f64::from(at[2]) + f64::from(size[2]),
+            ),
+        );
+        let k = if axis == Axis::Z { 1 } else { 2 };
+        let at_frac = |fu: f64, fv: f64| {
+            let mut p = lo + (hi - lo) * 0.5;
+            p.x = lo.x + (hi.x - lo.x) * fu;
+            p[k] = lo[k] + (hi[k] - lo[k]) * fv;
+            p
+        };
+        assert!(
+            is_fill(shot.rgb(at_frac(0.5, 0.85))),
+            "{view:?}: under the apex"
+        );
+        assert!(
+            is_fill(shot.rgb(at_frac(0.15, 0.1))),
+            "{view:?}: a base corner"
+        );
+        assert!(
+            !is_fill(shot.rgb(at_frac(0.1, 0.9))),
+            "{view:?}: beside the apex"
+        );
+    }
+}

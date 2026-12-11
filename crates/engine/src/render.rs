@@ -505,7 +505,7 @@ impl Renderer {
             None,
         );
 
-        let meshes = mesh::PROFILES
+        let meshes = mesh::OUTLINES
             .iter()
             .map(|&p| {
                 let data = mesh::build(p);
@@ -626,7 +626,7 @@ impl Renderer {
 
         // One upload: each profile's instances, the lines, then the edges.
         self.staging.clear();
-        let mut ranges = Vec::with_capacity(6);
+        let mut ranges = Vec::with_capacity(mesh::MESHES + 2);
         for batch in list.solids.iter().chain([&list.lines, &list.edges]) {
             let start = self.staging.len() as u32;
             self.staging.extend_from_slice(batch);
@@ -713,7 +713,7 @@ impl Renderer {
                 Style::Hologram => {
                     // Light adds, so batch order is free: each batch whole.
                     // Edges are a flat-style aid and are left out.
-                    let runs = (0..4)
+                    let runs = (0..mesh::MESHES)
                         .map(Batch::Solid)
                         .chain([Batch::Line])
                         .zip(&ranges)
@@ -727,8 +727,8 @@ impl Renderer {
                     for run in &list.runs {
                         let base = match run.batch {
                             Batch::Solid(i) => ranges[i].start,
-                            Batch::Line => ranges[4].start,
-                            Batch::Edge => ranges[5].start,
+                            Batch::Line => ranges[mesh::MESHES].start,
+                            Batch::Edge => ranges[mesh::MESHES + 1].start,
                             Batch::Glyph => 0,
                         };
                         let range = run.range.start + base..run.range.end + base;

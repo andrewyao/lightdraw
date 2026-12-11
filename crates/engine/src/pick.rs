@@ -8,6 +8,7 @@ use doc::{Axis, CellVec, Face, OccId, Profile, WorkPlane};
 use glam::DVec3;
 
 use crate::camera::Ray;
+use crate::mesh::Outline;
 use crate::scene::{Look, Scene};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,7 +146,7 @@ pub fn enter(
             clip(t0, [a / hu, b / hv, 0.0], t1);
         }
     } else {
-        for &(na, nb, c) in sides(profile) {
+        for &(na, nb, c) in sides(Outline::of(profile, axis)) {
             let along = na * da + nb * db;
             let at = na * a0 + nb * b0;
             if along == 0.0 {
@@ -174,24 +175,24 @@ pub fn enter(
 }
 
 /// Outline half-planes `na * a + nb * b <= c` in profile coordinates.
-fn sides(profile: Profile) -> &'static [(f64, f64, f64)] {
-    match profile {
+fn sides(outline: Outline) -> &'static [(f64, f64, f64)] {
+    match outline {
         // The ellipse is a quadric, tested on its own.
-        Profile::Ellipse => &[],
-        Profile::Rect => &[
+        Outline::Ellipse => &[],
+        Outline::Rect => &[
             (1.0, 0.0, 1.0),
             (-1.0, 0.0, 1.0),
             (0.0, 1.0, 1.0),
             (0.0, -1.0, 1.0),
         ],
-        Profile::Diamond => &[
+        Outline::Diamond => &[
             (1.0, 1.0, 1.0),
             (1.0, -1.0, 1.0),
             (-1.0, 1.0, 1.0),
             (-1.0, -1.0, 1.0),
         ],
         // Vertices at (+-1, 0) and (+-1/2, +-1).
-        Profile::Hexagon => &[
+        Outline::Hexagon => &[
             (0.0, 1.0, 1.0),
             (0.0, -1.0, 1.0),
             (2.0, 1.0, 2.0),
@@ -199,6 +200,10 @@ fn sides(profile: Profile) -> &'static [(f64, f64, f64)] {
             (-2.0, 1.0, 2.0),
             (-2.0, -1.0, 2.0),
         ],
+        // Vertices at (+-1, -1) and (0, 1).
+        Outline::Triangle => &[(0.0, -1.0, 1.0), (2.0, 1.0, 1.0), (-2.0, 1.0, 1.0)],
+        // Vertices at (-1, +-1) and (1, 0).
+        Outline::TriangleU => &[(-1.0, 0.0, 1.0), (1.0, 2.0, 1.0), (1.0, -2.0, 1.0)],
     }
 }
 
@@ -432,5 +437,32 @@ mod tests {
             world_to_cell(DVec3::new(-0.5, -1.0, 2.999)),
             CellVec::new(-1, -1, 2)
         );
+    }
+
+    fn straight(from: [f64; 3], dir: DVec3) -> Ray {
+        Ray {
+            origin: DVec3::from(from),
+            dir,
+        }
+    }
+
+    #[test]
+    fn a_triangle_points_along_its_second_in_plane_axis_on_every_axis() {
+        let (lo, hi) = (DVec3::ZERO, DVec3::splat(4.0));
+        let tri = |ray: Ray, axis| enter(&ray, lo, hi, Profile::Triangle, axis).is_some();
+        let down = |x, y| straight([x, y, 10.0], -DVec3::Z);
+        assert!(
+            tri(down(2.0, 3.6), Axis::Z),
+            "just under the apex, toward +y"
+        );
+        assert!(tri(down(0.3, 0.3), Axis::Z), "a base corner");
+        assert!(!tri(down(0.3, 3.7), Axis::Z), "beside the apex");
+        let ahead = |x, z| straight([x, -10.0, z], DVec3::Y);
+        assert!(tri(ahead(2.0, 3.6), Axis::Y), "apex up, toward +z");
+        assert!(!tri(ahead(0.3, 3.7), Axis::Y), "beside the apex");
+        assert!(!tri(ahead(3.7, 2.0), Axis::Y), "not pointing toward +x");
+        let side = |y, z| straight([10.0, y, z], -DVec3::X);
+        assert!(tri(side(2.0, 3.6), Axis::X), "apex up, toward +z");
+        assert!(!tri(side(0.3, 3.7), Axis::X), "beside the apex");
     }
 }

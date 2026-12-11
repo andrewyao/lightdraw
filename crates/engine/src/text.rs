@@ -163,6 +163,7 @@ fn usable(look: &Look, q: &Quad, face: Face) -> (f32, f32) {
         ),
         Profile::Diamond => (0.5, 0.5),
         Profile::Hexagon => (0.75, 0.5),
+        Profile::Triangle => (1.0 / 3.0, 1.0 / 3.0),
     };
     if q.right[iu] != 0.0 {
         (w * fu, h * fv)

@@ -144,6 +144,9 @@ pub enum Profile {
     Ellipse,
     Diamond,
     Hexagon,
+    /// Isosceles, apex at the middle of the high edge of the second in-plane
+    /// axis in x, y, z order.
+    Triangle,
 }
 
 /// What a connector draws at its `To` end.
@@ -505,5 +508,32 @@ impl Change {
                 write: Write::Clear(key),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    /// Bytes of `Change::set(n, Attr::Profile(p))` from logs written before
+    /// Triangle was appended. Appending must keep every one decoding.
+    #[test]
+    fn profiles_logged_before_triangle_still_decode() {
+        let n = NodeId {
+            client: ClientId(3),
+            seq: 7,
+        };
+        for (tag, p) in [
+            (0, Profile::Rect),
+            (1, Profile::Ellipse),
+            (2, Profile::Diamond),
+            (3, Profile::Hexagon),
+        ] {
+            let logged = [3, 7, 0, 1, 6, tag];
+            let got: Change = postcard::from_bytes(&logged).unwrap();
+            assert_eq!(got, Change::set(n, Attr::Profile(p)));
+        }
+        let new = postcard::to_allocvec(&Change::set(n, Attr::Profile(Profile::Triangle))).unwrap();
+        assert_eq!(new, [3, 7, 0, 1, 6, 4], "appended after the old ones");
     }
 }
