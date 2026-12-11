@@ -65,9 +65,10 @@ fn blur_focus() {
 
 type ToolKey = (Tool, &'static str, &'static str);
 
-const EDIT_TOOLS: [ToolKey; 2] = [
+const EDIT_TOOLS: [ToolKey; 3] = [
     (Tool::Select, "Select", "V"),
     (Tool::PushPull, "Push/Pull", "U"),
+    (Tool::Erase, "Eraser", "E"),
 ];
 const SHAPE_TOOLS: [ToolKey; 6] = [
     (Tool::Draw(Profile::Rect), "Rectangle", "R"),
@@ -103,7 +104,6 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
         "y" if cmd => Some(Key::Redo),
         "Escape" => Some(Key::Escape),
         "Delete" | "Backspace" => Some(Key::Delete),
-        "e" | "E" if !cmd && !e.alt_key() => Some(Key::Delete),
         _ => None,
     };
     if let Some(k) = ev {
@@ -397,10 +397,6 @@ fn Toolbar(sv: Sv, ui: Ui) -> impl IntoView {
                 <span class="caption">"Edit"</span>
                 <div class="row">
                     <ToolButtons sv ui tools=&EDIT_TOOLS/>
-                    <button title="Eraser (E, Del)" on:click=key(Key::Delete)>
-                        "Eraser"
-                        <kbd>"E"</kbd>
-                    </button>
                 </div>
             </div>
             <div class="group" data-testid="group-shapes">

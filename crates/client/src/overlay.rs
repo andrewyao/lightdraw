@@ -456,7 +456,21 @@ pub fn svg(f: &Frame) -> String {
         }
     }
 
-    if let Some(h) = f.hover.filter(|h| !f.state.selection.contains(h))
+    if f.tool == Tool::Erase
+        && let Some(h) = f.hover
+    {
+        let red = format!("fill: none; stroke: #ff4d4d; stroke-width: {}", 2.0 * w);
+        match world(f.doc, h) {
+            Some(b) => s.cube(b, &red),
+            None => {
+                for e in f.scene.entries().filter(|e| e.id.selects() == h) {
+                    if let Look::Connector { path, .. } = &e.look {
+                        s.poly(path, false, &red);
+                    }
+                }
+            }
+        }
+    } else if let Some(h) = f.hover.filter(|h| !f.state.selection.contains(h))
         && let Some(b) = world(f.doc, h)
     {
         let style = if matches!(f.tool, Tool::Connect(_)) {

@@ -417,7 +417,10 @@ impl Editor {
                 Mode::Resizing { handle, .. } => Some(handle),
                 _ => handle,
             };
-            let cursor = active.map_or("", |h| resize_cursor(doc, &camera, size, h));
+            let cursor = match self.tool {
+                Tool::Erase => "crosshair",
+                _ => active.map_or("", |h| resize_cursor(doc, &camera, size, h)),
+            };
             let _ = web_sys::HtmlElement::style(c).set_property("cursor", cursor);
         }
         let plane =
@@ -443,6 +446,9 @@ impl Editor {
 
     pub fn set_tool(&mut self, tool: Tool) {
         if self.state.mode == Mode::Idle && available(tool, self.layout) {
+            if tool == Tool::Erase {
+                self.state.selection.clear();
+            }
             self.tool = tool;
         }
     }

@@ -29,6 +29,8 @@ pub enum Tool {
     Connect(Tip),
     Text,
     Note,
+    /// Deletes whatever the pointer presses or drags across.
+    Erase,
 }
 
 /// What a click with the Text or Note tool places.
@@ -264,6 +266,11 @@ pub enum Mode {
         node: NodeId,
         face: Option<Face>,
     },
+    /// The primary button is down with the Erase tool. Everything already
+    /// deleted this gesture, so a node is deleted once.
+    Erasing {
+        erased: Vec<NodeId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,6 +333,11 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
         (Mode::Idle, Event::Down(Button::Primary, p)) if p.mods.space => {
             Mode::Panning { last: p.px }
         }
+        (Mode::Idle, Event::Down(Button::Primary, p)) if tool == Tool::Erase => {
+            erase(&p, Vec::new(), &mut selection, &mut out)
+        }
+        (Mode::Erasing { erased }, Event::Move(p)) => erase(&p, erased, &mut selection, &mut out),
+        (Mode::Erasing { .. }, Event::Up(_)) => Mode::Idle,
         (Mode::Idle, Event::Down(Button::Primary, p)) => {
             let placed = match tool {
                 Tool::Text => Some(Placed::Text),
@@ -522,6 +534,9 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
 
         (Mode::Idle, Event::Key(Key::Escape)) => {
             selection.clear();
+            if tool == Tool::Erase {
+                out.push(Command::UseTool(Tool::Select));
+            }
             Mode::Idle
         }
         (Mode::Idle, Event::Key(Key::Delete)) => {
@@ -666,7 +681,8 @@ fn press(
             }
             Mode::Idle
         }
-        Tool::Text | Tool::Note => Mode::Idle,
+        // Handled before `press`.
+        Tool::Text | Tool::Note | Tool::Erase => Mode::Idle,
     }
 }
 
@@ -714,8 +730,27 @@ fn wrote(mode: &Mode) -> bool {
         Mode::Dragging { grab, .. } | Mode::GizmoDrag { grab, .. } => {
             grab.delta != CellVec::default()
         }
+        Mode::Erasing { erased } => !erased.is_empty(),
         _ => false,
     }
+}
+
+/// Deletes what the pointer is over, unless this gesture already did. An
+/// instance part erases its whole instance, as selecting it would.
+fn erase(
+    p: &Pointer,
+    mut erased: Vec<NodeId>,
+    selection: &mut Vec<NodeId>,
+    out: &mut Vec<Command>,
+) -> Mode {
+    if let Some(node) = p.hit.as_ref().map(|h| h.id.selects()).or(p.link)
+        && !erased.contains(&node)
+    {
+        out.push(Command::Doc(DocOp::Delete(vec![node])));
+        selection.retain(|n| *n != node);
+        erased.push(node);
+    }
+    Mode::Erasing { erased }
 }
 
 /// Emits the writes for a new offset, if it differs from the last one.
@@ -2259,5 +2294,88 @@ mod tests {
                 d: Extent(4),
             }
         );
+    }
+
+    fn deletes(cmds: &[Command]) -> Vec<Vec<NodeId>> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Command::Doc(DocOp::Delete(n)) => Some(n.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pressing_a_shape_with_the_eraser_deletes_just_it_and_keeps_erasing() {
+        let mut b = Builder::new();
+        let a = boxed(&mut b, [0, 0, 0], [2, 2, 1]);
+        boxed(&mut b, [5, 0, 0], [2, 2, 1]);
+        let on_a = hitting(above(1.0, 1.0), a, DVec3::Z, [1.0, 1.0, 1.0]);
+        let (s, cmds) = run(
+            &b,
+            Tool::Erase,
+            State::default(),
+            vec![Event::Down(Button::Primary, on_a.clone()), Event::Up(on_a)],
+        );
+        assert_eq!(deletes(&cmds), vec![vec![a]]);
+        assert_eq!(cmds.len(), 1, "no tool change: {cmds:?}");
+        assert_eq!(s.mode, Mode::Idle);
+    }
+
+    #[test]
+    fn dragging_the_eraser_across_two_shapes_deletes_both_in_one_gesture() {
+        let mut b = Builder::new();
+        let a = boxed(&mut b, [0, 0, 0], [2, 2, 1]);
+        let c = boxed(&mut b, [5, 0, 0], [2, 2, 1]);
+        let on_a = hitting(above(1.0, 1.0), a, DVec3::Z, [1.0, 1.0, 1.0]);
+        let on_c = hitting(above(6.0, 1.0), c, DVec3::Z, [6.0, 1.0, 1.0]);
+        let cx = Ctx {
+            doc: b.doc(),
+            locked: None,
+            sight: Sight::Orbit,
+        };
+        let mut state = State::default();
+        let mut all = Vec::new();
+        for (i, e) in [
+            Event::Down(Button::Primary, above(-2.0, 1.0)),
+            Event::Move(on_a.clone()),
+            Event::Move(on_a),
+            Event::Move(above(3.5, 1.0)),
+            Event::Move(on_c.clone()),
+            Event::Up(on_c),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (s, out) = step(state, e, Tool::Erase, cx);
+            // The editor keeps one undo entry open while the mode is busy.
+            assert_eq!(s.mode == Mode::Idle, i == 5, "step {i}: {:?}", s.mode);
+            all.extend(out);
+            state = s;
+        }
+        assert_eq!(deletes(&all), vec![vec![a], vec![c]]);
+    }
+
+    #[test]
+    fn erasing_empty_space_deletes_nothing() {
+        let mut b = Builder::new();
+        boxed(&mut b, [0, 0, 0], [2, 2, 1]);
+        let (_, cmds) = run(
+            &b,
+            Tool::Erase,
+            State::default(),
+            vec![
+                Event::Down(Button::Primary, above(-3.0, -3.0)),
+                Event::Up(above(-3.0, -3.0)),
+            ],
+        );
+        assert!(cmds.is_empty(), "{cmds:?}");
+    }
+
+    #[test]
+    fn escape_puts_the_eraser_down() {
+        let b = Builder::new();
+        let (_, cmds) = run(&b, Tool::Erase, State::default(), vec![Event::Key(Key::Escape)]);
+        assert_eq!(cmds, vec![Command::UseTool(Tool::Select)]);
     }
 }

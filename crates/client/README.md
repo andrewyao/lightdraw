@@ -18,7 +18,7 @@ The server listens on :8080 and serves `crates/client/dist`. Open http://localho
 - The toolbar's 3D | 2D [view] | Quad control picks the layout. 2D, the default, is one flat view with no glow or screen effects, looking from the Top, Front, Right, Back, or Left: right-drag pans, and push/pull, orbit, and Shift-drag's move out of a face are off (the Elevation box and [ ] still lift shapes). 3D is the hologram with orbit, push/pull, and every camera angle. Quad shows four panes in third-angle order: Top and 3D above, Front and Right below. The flat panes share one target and zoom, so panning Front sideways pans Top too; the 3D pane orbits on its own. Selection, hover, drafts, and peers show in every pane.
 - M switches between 3D and 2D (2D comes back to its last view). Q switches Quad on and back to the layout before it. 1/2/3/4/5 are Front/Right/Top/Back/Left: in 2D they pick the view, and in a 3D pane (the 3D layout, or Quad's 3D pane under the pointer) they snap the camera.
 - In a flat view, a press on a face that looks at you draws on that face, and a press on empty space draws on the plane through the origin that faces you (Front: y = 0). Drag moves in the view plane.
-- Tools: V select, R rectangle, D diamond, O ellipse, H hexagon, Y triangle, S sphere, A arrow, L line, T text, N note, U push/pull. Each toolbar button shows its key.
+- Tools: V select, R rectangle, D diamond, O ellipse, H hexagon, Y triangle, S sphere, A arrow, L line, T text, N note, U push/pull, E eraser. Each toolbar button shows its key.
 - In 3D, draw on the ground, or press on a face to draw on that face.
 - After a shape, connector, text, or note is made, the tool goes back to Select.
 - Selecting a shape opens the Style panel: text and border colours from one palette, background colour from a lighter one, border thickness (0 hides the border), and background opacity. Each change applies to every selected shape as one undo step. In 2D an opaque background hides what is under it; in 3D colours join the hologram's hue family.
@@ -27,7 +27,7 @@ The server listens on :8080 and serves `crates/client/dist`. Open http://localho
 - Elevation, in 2D and 3D: the panel's Elevation box sets the selection's height above the ground in cells, and ] raises it or [ lowers it by one. Lowering stops at the ground. Each change is one undo step.
 - Right-drag orbits (pans in a flat view), middle-drag or Space-drag pans, the wheel dollies to the cursor. Each acts on the pane under the pointer.
 - Double-click a face or connector to type. Enter or Escape commits.
-- E (eraser), Delete, or Backspace deletes the selection. Cmd/Ctrl+Z undoes, Shift+Cmd/Ctrl+Z redoes.
+- The eraser (E) deletes what you press or drag across; red marks what it would take, and one drag is one undo step. It stays on until you pick another tool or press Escape. Delete or Backspace deletes the selection. Cmd/Ctrl+Z undoes, Shift+Cmd/Ctrl+Z redoes.
 - F toggles prototype B (stacked floors), PageUp/PageDown change floor.
 - K opens the component library, G the look lab.
 
