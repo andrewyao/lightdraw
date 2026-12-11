@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use glam::DVec3;
 
-use crate::camera::Camera;
+use crate::camera::{Camera, Projection};
 use crate::mesh;
 use crate::scene::{Entry, LINE_RADIUS, Look, Scene, Shade, TIP_RADIUS};
 pub use crate::text::GlyphInstance;
@@ -24,6 +24,8 @@ pub enum Batch {
     /// `solids[i]`.
     Solid(usize),
     Line,
+    /// `edges`.
+    Edge,
     Glyph,
 }
 
@@ -47,6 +49,10 @@ pub struct DrawList {
     /// emissive boxes with the rect mesh, in their own pass so the hologram
     /// look can draw edges differently.
     pub lines: Vec<Instance>,
+    /// Zero-thickness tiles an orthographic view sees exactly edge-on, as
+    /// lines in their stroke colour, so they do not vanish. Only the flat
+    /// style draws these.
+    pub edges: Vec<Instance>,
     /// World bounds of the whole page, not just what is visible, so the
     /// projector stays put as the camera moves.
     pub bounds: Option<(DVec3, DVec3)>,
@@ -61,7 +67,7 @@ pub struct DrawList {
 
 impl DrawList {
     pub fn len(&self) -> usize {
-        self.solids.iter().map(Vec::len).sum::<usize>() + self.lines.len()
+        self.solids.iter().map(Vec::len).sum::<usize>() + self.lines.len() + self.edges.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,24 +80,36 @@ impl DrawList {
             s.clear();
         }
         self.lines.clear();
+        self.edges.clear();
         self.glyphs.clear();
         self.runs.clear();
         self.bounds = scene.bounds();
         let eye = camera.eye();
         let frustum = camera.frustum(size);
         let view = Eye::new(camera, size);
+        // A snapped view's forward carries ~1e-17 off its axis, which would
+        // outvote the tie-breakers between shapes level with each other.
+        let toward = (-camera.basis().forward).map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
+        let nearest =
+            |e: &Entry| DVec3::select(toward.cmpge(DVec3::ZERO), e.max, e.min).dot(toward);
         let mut visible: Vec<&Entry> = scene.visible(&frustum).collect();
         visible.sort_by(|a, b| {
-            a.max
-                .z
-                .total_cmp(&b.max.z)
+            nearest(a)
+                .total_cmp(&nearest(b))
                 .then_with(|| a.id.via.cmp(&b.id.via))
                 .then_with(|| a.stack.cmp(&b.stack))
                 .then_with(|| a.id.node.cmp(&b.id.node))
         });
+        let edge_on = (camera.projection == Projection::Orthographic).then(|| EdgeOn {
+            toward,
+            half: 0.5 / camera.px_per_cell(0.0, size),
+        });
         for e in visible {
             let lens = self.lens();
             self.body(e, eye);
+            if let Some(view) = &edge_on {
+                self.edge(e, eye, view);
+            }
             if e.label.is_some() {
                 text::emit(&mut self.glyphs, &mut self.atlas, e, &view);
             }
@@ -99,7 +117,7 @@ impl DrawList {
         }
     }
 
-    fn lens(&self) -> [usize; 6] {
+    fn lens(&self) -> [usize; 7] {
         let s = &self.solids;
         [
             s[0].len(),
@@ -107,13 +125,14 @@ impl DrawList {
             s[2].len(),
             s[3].len(),
             self.lines.len(),
+            self.edges.len(),
             self.glyphs.len(),
         ]
     }
 
     /// Appends a run for each batch that grew since `before`, merging with
     /// the last run when it continues it.
-    fn mark(&mut self, before: [usize; 6]) {
+    fn mark(&mut self, before: [usize; 7]) {
         let after = self.lens();
         let batches = [
             Batch::Solid(0),
@@ -121,6 +140,7 @@ impl DrawList {
             Batch::Solid(2),
             Batch::Solid(3),
             Batch::Line,
+            Batch::Edge,
             Batch::Glyph,
         ];
         for ((batch, from), to) in batches.into_iter().zip(before).zip(after) {
@@ -134,6 +154,32 @@ impl DrawList {
                 }
                 _ => self.runs.push(Run { batch, range }),
             }
+        }
+    }
+
+    /// A tile with an extent of zero on an axis square to the view shows
+    /// nothing but its edge, so that axis grows to its stroke width in
+    /// pixels, at least one.
+    fn edge(&mut self, e: &Entry, eye: DVec3, view: &EdgeOn) {
+        if !matches!(e.look, Look::Solid { .. }) {
+            return;
+        }
+        let (mut lo, mut hi) = (e.min, e.max);
+        let mut thin = false;
+        let grow = view.half * f64::from(e.shade.stroke_px.max(1.0));
+        for k in 0..3 {
+            if hi[k] - lo[k] < 1e-9 && view.toward[k] == 0.0 {
+                lo[k] -= grow;
+                hi[k] += grow;
+                thin = true;
+            }
+        }
+        if thin {
+            let shade = Shade {
+                fill: e.shade.stroke,
+                ..e.shade
+            };
+            self.edges.push(instance(lo - eye, AXIS_Z, hi - lo, &shade));
         }
     }
 
@@ -169,6 +215,14 @@ impl DrawList {
             }
         }
     }
+}
+
+/// What `DrawList::edge` needs of an orthographic view.
+struct EdgeOn {
+    /// Toward the viewer, with snapping noise zeroed.
+    toward: DVec3,
+    /// Half a pixel, in cells.
+    half: f64,
 }
 
 fn instance(rel_min: DVec3, axis: f32, size: DVec3, shade: &Shade) -> Instance {
@@ -432,6 +486,35 @@ mod tests {
             fills,
             vec![[false, true], [true, false]],
             "the newer shape moved to the bottom paints first, under the older one"
+        );
+    }
+
+    #[test]
+    fn a_front_view_paints_the_shape_nearer_the_viewer_last() {
+        let mut b = Builder::new();
+        let page = b.page();
+        let near = [255, 0, 0, 255];
+        let far = [0, 255, 0, 255];
+        b.shape(page, Profile::Rect, Axis::Z, [0, 0, 0], [2, 1, 1], near);
+        b.shape(page, Profile::Rect, Axis::Z, [0, 5, 0], [2, 1, 3], far);
+        let scene = Scene::build(b.doc(), page);
+        let mut cam = Camera {
+            target: DVec3::new(1.0, 3.0, 1.0),
+            distance: 20.0,
+            projection: crate::Projection::Orthographic,
+            ..Camera::default()
+        };
+        cam.snap(crate::View::Front);
+        let mut list = DrawList::default();
+        list.encode(&scene, &cam, [800, 600]);
+        let fills: Vec<[bool; 2]> = list.solids[mesh::index(Profile::Rect)]
+            .iter()
+            .map(|i| [i[8] > 0.5, i[9] > 0.5])
+            .collect();
+        assert_eq!(
+            fills,
+            vec![[false, true], [true, false]],
+            "the taller box behind paints first, the nearer one over it"
         );
     }
 

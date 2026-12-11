@@ -3,11 +3,14 @@
 //! - `occurrences()` every occurrence on the canvas page: `id`, `kind`,
 //!   `box` (world cells: x, y, z, w, h, d) or `from`/`to` for connectors,
 //!   and `text`.
-//! - `camera()` target, eye, yaw, pitch, distance, dimension ("2D" or "3D"),
-//!   orthographic.
+//! - `camera()` the active pane's camera: target, eye, yaw, pitch, distance,
+//!   dimension ("2D" or "3D"), orthographic, plus `layout` ("3D", "2D", or
+//!   "Quad") and the pane's `sight` ("Top", "Front", ..., "3D").
+//! - `panes()` every pane: `sight` and `rect` (x, y, w, h in device pixels).
 //! - `peers()` the other clients: id, cursor, selection size.
 //! - `me()` this client's id, the room, and whether it is online.
 
+use client::camera::{Layout, Sight};
 use doc::{CellBox, CellVec, End, Item};
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::JsValue;
@@ -91,7 +94,16 @@ fn occurrences(sh: &Shared) -> JsValue {
 
 fn camera(sh: &Shared) -> JsValue {
     let ed = sh.borrow();
-    let c = &ed.camera;
+    let (sight, c, _) = ed.pane();
+    let layout = match ed.layout {
+        Layout::Orbit => "3D",
+        Layout::Flat(_) => "2D",
+        Layout::Quad => "Quad",
+    };
+    let dimension = match sight {
+        Sight::Flat(_) => "2D",
+        Sight::Orbit => "3D",
+    };
     let v3 = |v: glam::DVec3| obj(&[("x", num(v.x)), ("y", num(v.y)), ("z", num(v.z))]);
     obj(&[
         ("target", v3(c.target)),
@@ -99,12 +111,26 @@ fn camera(sh: &Shared) -> JsValue {
         ("yaw", num(c.yaw)),
         ("pitch", num(c.pitch)),
         ("distance", num(c.distance)),
-        ("dimension", JsValue::from_str(ed.dimension.label())),
+        ("dimension", JsValue::from_str(dimension)),
+        ("layout", JsValue::from_str(layout)),
+        ("sight", JsValue::from_str(sight.label())),
         (
             "orthographic",
             JsValue::from_bool(c.projection == engine::Projection::Orthographic),
         ),
     ])
+}
+
+fn panes(sh: &Shared) -> JsValue {
+    let out = Array::new();
+    for (sight, rect) in sh.borrow().panes() {
+        let [x, y, w, h] = rect.map(num);
+        out.push(&obj(&[
+            ("sight", JsValue::from_str(sight.label())),
+            ("rect", obj(&[("x", x), ("y", y), ("w", w), ("h", h)])),
+        ]));
+    }
+    out.into()
 }
 
 fn peers(sh: &Shared) -> JsValue {
@@ -150,9 +176,10 @@ pub fn install(sh: &Shared) {
         return;
     };
     let hook = Object::new();
-    let getters: [(&str, Getter); 4] = [
+    let getters: [(&str, Getter); 5] = [
         ("occurrences", occurrences),
         ("camera", camera),
+        ("panes", panes),
         ("peers", peers),
         ("me", me),
     ];

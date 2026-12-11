@@ -1,24 +1,26 @@
 //! The wasm glue: one `Editor` owns the replica, the engine scene, the
-//! camera, the reducer state, and the GPU. DOM handlers and the socket reach
+//! cameras and pane layout, the reducer state, and the GPU. DOM handlers and the socket reach
 //! it through `Shared`. Signals hold only plain copies, refreshed by `sync`
 //! after every mutation, so no borrow is held while Leptos reacts.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use client::camera::{self, Dimension, Orbit};
+use client::camera::{Cameras, Layout, Sight};
 use client::components::{self, Source};
+use client::elevation::{self, Lift};
 use client::floors::Floors;
 use client::history::History;
 use client::interaction::{
-    self, Command, Ctx, DocOp, Event, GROUND, Mode, Mods, Pointer, State, Tool,
+    self, Command, Ctx, DocOp, Event, GROUND, Key, Mode, Mods, Pointer, State, Tool,
 };
 use client::look;
 use client::overlay;
 use client::style::{self, Style};
 use doc::{Change, Dirty, Doc, NodeId, Point3, Presence, WorkPlane};
-use engine::{Camera, Gpu, HoloParams, Scene};
+use engine::{Camera, Gpu, HoloParams, Scene, View};
 use glam::DVec3;
 use leptos::prelude::*;
 use web_sys::{Element, HtmlCanvasElement};
@@ -59,9 +61,14 @@ pub struct Ui {
     pub selected: RwSignal<usize>,
     /// The first styleable selected node's style; None hides the panel.
     pub style: RwSignal<Option<Style>>,
+    /// The first movable selected node's height above the ground; None when
+    /// nothing selected can move.
+    pub elevation: RwSignal<Option<i32>>,
     pub text: RwSignal<Option<TextBox>>,
     pub floor: RwSignal<Option<i32>>,
-    pub dimension: RwSignal<Dimension>,
+    pub layout: RwSignal<Layout>,
+    /// The flat view the 2D layout shows, or would show.
+    pub flat: RwSignal<View>,
     pub holo: RwSignal<HoloParams>,
     pub lab: RwSignal<bool>,
     pub library: RwSignal<bool>,
@@ -77,9 +84,11 @@ impl Ui {
             tool: RwSignal::new(Tool::Select),
             selected: RwSignal::new(0),
             style: RwSignal::new(None),
+            elevation: RwSignal::new(None),
             text: RwSignal::new(None),
             floor: RwSignal::new(None),
-            dimension: RwSignal::new(Dimension::default()),
+            layout: RwSignal::new(Layout::default()),
+            flat: RwSignal::new(View::Top),
             holo: RwSignal::new(holo),
             lab: RwSignal::new(false),
             library: RwSignal::new(false),
@@ -99,10 +108,15 @@ pub struct Editor {
     pub collab: Collab,
     pub page: Option<NodeId>,
     pub scene: Scene,
-    pub camera: Camera,
-    pub dimension: Dimension,
-    /// The 3D orientation to restore when leaving 2D.
-    resume: Orbit,
+    pub cams: Cameras,
+    pub layout: Layout,
+    /// The flat view M returns to.
+    flat_view: View,
+    /// The layout Q returns to.
+    before_quad: Layout,
+    /// Index into `panes()` of the pane under the pointer, held from a press
+    /// to its release.
+    pub active: usize,
     /// Canvas size in device pixels.
     pub size: [u32; 2],
     pub dpr: f64,
@@ -127,21 +141,20 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(ui: Ui, room: String) -> Editor {
-        let start = Camera {
+        let cams = Cameras::new(Camera {
             target: DVec3::new(4.0, 4.0, 0.0),
             ..Camera::default()
-        };
-        let dimension = Dimension::default();
-        let mut camera = start;
-        camera::settle(&mut camera, dimension);
+        });
         Editor {
             ui,
             collab: Collab::new(room),
             page: None,
             scene: Scene::default(),
-            camera,
-            dimension,
-            resume: Orbit::of(&start),
+            cams,
+            layout: Layout::default(),
+            flat_view: View::Top,
+            before_quad: Layout::default(),
+            active: 0,
             size: [1, 1],
             dpr: 1.0,
             state: State::default(),
@@ -172,13 +185,40 @@ impl Editor {
         self.floors.map(Floors::plane)
     }
 
+    pub fn panes(&self) -> Vec<(Sight, [u32; 4])> {
+        self.layout.panes(self.size)
+    }
+
+    /// The active pane's sight, camera, and rect.
+    pub fn pane(&self) -> (Sight, Camera, [u32; 4]) {
+        let panes = self.panes();
+        let (sight, rect) = panes[self.active.min(panes.len() - 1)];
+        (sight, self.cams.camera(sight), rect)
+    }
+
+    /// Device pixel `px` in the active pane's own pixels. Between gestures
+    /// the pane under `px` becomes the active one first.
+    fn locate(&mut self, px: [f64; 2]) -> [f64; 2] {
+        if self.state.mode == Mode::Idle {
+            let inside = |r: [u32; 4]| {
+                let [x, y, w, h] = r.map(f64::from);
+                px[0] >= x && px[0] < x + w && px[1] >= y && px[1] < y + h
+            };
+            if let Some(i) = self.panes().iter().position(|p| inside(p.1)) {
+                self.active = i;
+            }
+        }
+        let (_, _, r) = self.pane();
+        [px[0] - f64::from(r[0]), px[1] - f64::from(r[1])]
+    }
+
     /// Runs one input through the reducer and its commands through the doc.
     pub fn dispatch(&mut self, ev: Event) {
         let doc = self.collab.replica().map_or(&self.empty, |r| r.doc());
         let cx = Ctx {
             doc,
             locked: self.floors.map(Floors::plane),
-            dimension: self.dimension,
+            sight: self.pane().0,
         };
         let (state, cmds) = interaction::step(std::mem::take(&mut self.state), ev, self.tool, cx);
         self.state = state;
@@ -235,7 +275,10 @@ impl Editor {
                 }
             }
             Command::UseTool(t) => self.tool = t,
-            Command::Camera(op) => camera::apply(&mut self.camera, op, self.size, self.dimension),
+            Command::Camera(op) => {
+                let (sight, _, [.., w, h]) = self.pane();
+                self.cams.apply(sight, op, [w, h]);
+            }
             Command::Undo => {
                 if let Some(inv) = self.history.undo()
                     && let Some((b, redo)) = self.apply(inv)
@@ -334,45 +377,51 @@ impl Editor {
         }
     }
 
-    /// A pointer sample with every hit test run.
+    /// Pane-local device pixels for a wheel at `client` (CSS pixels).
+    pub fn wheel_at(&mut self, client: [f64; 2]) -> [f64; 2] {
+        self.locate([client[0] * self.dpr, client[1] * self.dpr])
+    }
+
+    /// A pointer sample with every hit test run in the active pane.
     pub fn pointer(&mut self, client: [f64; 2], shift: bool) -> Pointer {
-        let px = [client[0] * self.dpr, client[1] * self.dpr];
-        let ray = self.camera.ray(px, self.size);
-        let hit = engine::pick::pick(&self.scene, &ray);
+        let px = self.locate([client[0] * self.dpr, client[1] * self.dpr]);
+        let (sight, camera, [.., w, h]) = self.pane();
+        let size = [w, h];
+        let ray = camera.ray(px, size);
+        let hit = engine::pick::pick(&self.scene, &ray).or_else(|| {
+            let facing = sight.facing()?;
+            overlay::edge_at(&self.scene, &camera, size, px, 6.0 * self.dpr, facing)
+        });
         let doc = self.doc();
         let gizmo = (self.tool == Tool::Select)
             .then(|| {
                 overlay::gizmo_at(
                     doc,
                     &self.state.selection,
-                    &self.camera,
-                    self.size,
+                    &camera,
+                    size,
                     px,
                     10.0 * self.dpr,
                 )
             })
             .flatten();
-        let link = overlay::link_at(&self.scene, &self.camera, self.size, px, 6.0 * self.dpr);
+        let link = overlay::link_at(&self.scene, &camera, size, px, 6.0 * self.dpr);
         let handle = (self.tool == Tool::Select)
             .then(|| {
-                let hs = overlay::handles(doc, &self.state.selection, self.dimension);
-                overlay::handle_at(&hs, &self.camera, self.size, px, 8.0 * self.dpr)
+                let hs = overlay::handles(doc, &self.state.selection, sight);
+                overlay::handle_at(&hs, &camera, size, px, 8.0 * self.dpr)
             })
             .flatten();
         if let Some(c) = &self.canvas {
-            // Screen +Y is world +Y in 2D, so matching sides run "/".
             let active = match self.state.mode {
                 Mode::Resizing { handle, .. } => Some(handle),
                 _ => handle,
             };
-            let cursor = match active.map(|h| h.corner) {
-                Some(k) if k.high_x == k.high_y => "nesw-resize",
-                Some(_) => "nwse-resize",
-                None => "",
-            };
+            let cursor = active.map_or("", |h| resize_cursor(doc, &camera, size, h));
             let _ = web_sys::HtmlElement::style(c).set_property("cursor", cursor);
         }
-        let plane = self.locked().unwrap_or(self.state.plane);
+        let plane =
+            interaction::plane_from(sight, self.locked().into_iter().chain([self.state.plane]));
         self.cursor = hit
             .as_ref()
             .map(|h| h.point)
@@ -393,7 +442,7 @@ impl Editor {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
-        if self.state.mode == Mode::Idle && available(tool, self.dimension) {
+        if self.state.mode == Mode::Idle && available(tool, self.layout) {
             self.tool = tool;
         }
     }
@@ -411,16 +460,64 @@ impl Editor {
         }
     }
 
-    /// Switches between 2D and 3D. Only between gestures.
-    pub fn set_dimension(&mut self, to: Dimension) {
-        if self.state.mode != Mode::Idle || to == self.dimension {
+    /// Sets or nudges the height of every movable selected node, as one undo
+    /// step.
+    pub fn lift(&mut self, lift: Lift) {
+        if self.state.mode != Mode::Idle {
             return;
         }
-        self.resume = camera::switch(&mut self.camera, to, self.resume);
-        self.dimension = to;
+        let changes = elevation::changes(self.doc(), &self.state.selection, lift);
+        if !changes.is_empty() {
+            self.submit(changes);
+        }
+    }
+
+    /// Switches the pane layout. Only between gestures. Leaving a layout
+    /// with one kind of view, the other kind takes up where it looked.
+    pub fn set_layout(&mut self, to: Layout) {
+        if self.state.mode != Mode::Idle || to == self.layout {
+            return;
+        }
+        match self.layout {
+            Layout::Orbit => self.cams.flat_from_orbit(),
+            Layout::Flat(_) if to.has_orbit() => self.cams.orbit_from_flat(),
+            Layout::Flat(_) | Layout::Quad => {}
+        }
+        if let Layout::Flat(v) = to {
+            self.flat_view = v;
+        }
+        if to == Layout::Quad {
+            self.before_quad = self.layout;
+        }
+        self.layout = to;
+        self.active = 0;
         self.state.plane = self.locked().unwrap_or(GROUND);
         if !available(self.tool, to) {
             self.tool = Tool::Select;
+        }
+    }
+
+    /// M: between the 3D view and the last flat view.
+    pub fn toggle_flat(&mut self) {
+        self.set_layout(match self.layout {
+            Layout::Flat(_) => Layout::Orbit,
+            Layout::Orbit | Layout::Quad => Layout::Flat(self.flat_view),
+        });
+    }
+
+    /// Q: into the four-pane layout and back to the one before it.
+    pub fn toggle_quad(&mut self) {
+        self.set_layout(match self.layout {
+            Layout::Quad => self.before_quad,
+            _ => Layout::Quad,
+        });
+    }
+
+    /// A number key: picks the view in the flat layout, and snaps a 3D pane.
+    pub fn view_key(&mut self, v: View) {
+        match self.layout {
+            Layout::Flat(_) => self.set_layout(Layout::Flat(v)),
+            Layout::Orbit | Layout::Quad => self.dispatch(Event::Key(Key::View(v))),
         }
     }
 
@@ -440,22 +537,27 @@ impl Editor {
         }
     }
 
-    /// The lattice cell under device pixel `px` on the active plane.
+    /// The lattice cell under the active pane's pixel `px` on the plane that
+    /// pane draws on.
     fn cell_at(&self, px: [f64; 2]) -> doc::CellVec {
-        let ray = self.camera.ray(px, self.size);
-        let plane = self.locked().unwrap_or(GROUND);
+        let (sight, camera, [.., w, h]) = self.pane();
+        let ray = camera.ray(px, [w, h]);
+        let plane = interaction::plane_from(sight, self.locked());
         engine::pick::on_plane(&ray, &plane)
             .map(|(_, c)| c)
-            .unwrap_or_else(|| engine::pick::world_to_cell(self.camera.target))
+            .unwrap_or_else(|| engine::pick::world_to_cell(camera.target))
     }
 
     /// Places a library entry ("builtin:i" or "room:i") at `client` (CSS
-    /// pixels), or at the middle of the screen.
+    /// pixels), or at the middle of the active pane.
     pub fn place(&mut self, key: &str, client: Option<[f64; 2]>) {
-        let px = client.map_or(
-            [f64::from(self.size[0]) / 2.0, f64::from(self.size[1]) / 2.0],
-            |c| [c[0] * self.dpr, c[1] * self.dpr],
-        );
+        let px = match client {
+            Some(c) => self.locate([c[0] * self.dpr, c[1] * self.dpr]),
+            None => {
+                let [.., w, h] = self.pane().2;
+                [f64::from(w) / 2.0, f64::from(h) / 2.0]
+            }
+        };
         let at = self.cell_at(px);
         let (Some(page), Some(rep)) = (self.page, self.collab.replica_mut()) else {
             return;
@@ -511,11 +613,15 @@ impl Editor {
 
     fn presence(&self) -> Presence {
         let point = |v: DVec3| Point3::new(v.x as f32, v.y as f32, v.z as f32);
+        let camera = match self.layout {
+            Layout::Flat(v) => self.cams.camera(Sight::Flat(v)),
+            Layout::Orbit | Layout::Quad => self.cams.orbit,
+        };
         Presence {
             cursor: self.cursor.and_then(point),
             selection: self.state.selection.clone(),
-            camera: point(self.camera.eye())
-                .zip(point(self.camera.target))
+            camera: point(camera.eye())
+                .zip(point(camera.target))
                 .map(|(eye, look)| doc::Camera { eye, look }),
             plane: Some(self.locked().unwrap_or(self.state.plane)),
             presenting: None,
@@ -541,13 +647,25 @@ impl Editor {
         let mut holo = self.ui.holo.get_untracked();
         holo.time = (now_ms / 1000.0) as f32;
         let markers = self.markers();
+        let panes: Vec<(Sight, Camera, [u32; 4])> = self
+            .panes()
+            .into_iter()
+            .map(|(sight, rect)| (sight, self.cams.camera(sight), rect))
+            .collect();
         if let Some(g) = &mut self.gpu {
-            g.set_style(self.dimension.style());
+            let panes: Vec<engine::Pane> = panes
+                .iter()
+                .map(|(sight, camera, rect)| engine::Pane {
+                    rect: *rect,
+                    camera,
+                    style: sight.style(),
+                })
+                .collect();
             g.set_markers(&markers);
-            g.draw(&self.scene, &self.camera, &holo);
+            g.draw(&self.scene, &panes, &holo);
         }
         if let Some(el) = &self.overlay {
-            el.set_inner_html(&self.overlay_svg());
+            el.set_inner_html(&self.overlay_html(&panes));
         }
         if self.collab.online() && now_ms - self.sent_at > 50.0 {
             let p = self.presence();
@@ -576,7 +694,8 @@ impl Editor {
             .collect()
     }
 
-    fn overlay_svg(&self) -> String {
+    /// One SVG per pane, placed over its rect and clipped to it.
+    fn overlay_html(&self, panes: &[(Sight, Camera, [u32; 4])]) -> String {
         let me = self.collab.replica().map(|r| r.client());
         let peers = self
             .collab
@@ -592,30 +711,55 @@ impl Editor {
                 v
             })
             .unwrap_or_default();
-        let body = overlay::svg(&overlay::Frame {
-            doc: self.doc(),
-            scene: &self.scene,
-            camera: &self.camera,
-            size: self.size,
-            dpr: self.dpr,
-            state: &self.state,
-            tool: self.tool,
-            hover: self.hover,
-            peers,
-            floors: self.floors,
-            dimension: self.dimension,
-        });
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" preserveAspectRatio="none" style="width:100%;height:100%">{body}</svg>"#,
-            self.size[0], self.size[1],
-        )
+        let quad = self.layout == Layout::Quad;
+        let mut html = String::new();
+        for (sight, camera, [x, y, w, h]) in panes {
+            let body = overlay::svg(&overlay::Frame {
+                doc: self.doc(),
+                scene: &self.scene,
+                camera,
+                size: [*w, *h],
+                dpr: self.dpr,
+                state: &self.state,
+                tool: self.tool,
+                hover: self.hover,
+                peers: peers.clone(),
+                floors: self.floors,
+                sight: *sight,
+            });
+            let d = self.dpr;
+            let (fw, fh) = (f64::from(*w), f64::from(*h));
+            let border = if quad {
+                format!(
+                    r#"<rect x="0" y="0" width="{fw}" height="{fh}" style="fill: none; stroke: rgba(120,220,255,0.35); stroke-width: {}"/>"#,
+                    2.0 * d
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                html,
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" preserveAspectRatio="none" style="position:absolute;left:{}px;top:{}px;width:{}px;height:{}px;overflow:hidden">{body}{border}<text x="{}" y="{}" style="fill: rgba(160,230,255,0.75); font: {}px system-ui, sans-serif">{}</text></svg>"#,
+                f64::from(*x) / d,
+                f64::from(*y) / d,
+                fw / d,
+                fh / d,
+                10.0 * d,
+                20.0 * d,
+                12.0 * d,
+                sight.label(),
+            );
+        }
+        html
     }
 
     fn text_box(&self) -> Option<TextBox> {
         let Mode::EditingText { node, face } = self.state.mode else {
             return None;
         };
-        let [l, t, w, h] = overlay::text_rect(&self.scene, &self.camera, self.size, node, face)?;
+        let (_, camera, [x, y, pw, ph]) = self.pane();
+        let [l, t, w, h] = overlay::text_rect(&self.scene, &camera, [pw, ph], node, face)?;
+        let (l, t) = (l + f64::from(x), t + f64::from(y));
         let value = match self.doc().node(node) {
             Some(
                 doc::Node::Shape { body, .. }
@@ -638,13 +782,28 @@ impl Editor {
 }
 
 /// Push/pull only makes sense with depth to pull into.
-pub fn available(tool: Tool, dim: Dimension) -> bool {
-    tool != Tool::PushPull || dim == Dimension::Three
+pub fn available(tool: Tool, layout: Layout) -> bool {
+    tool != Tool::PushPull || layout.has_orbit()
+}
+
+/// The resize cursor whose diagonal runs the way `h` sits from its box's
+/// centre on screen.
+fn resize_cursor(
+    doc: &Doc,
+    camera: &Camera,
+    size: [u32; 2],
+    h: interaction::Handle,
+) -> &'static str {
+    let centre = overlay::world(doc, h.node).map(interaction::center);
+    match centre.and_then(|c| camera.project(c, size).zip(camera.project(h.at, size))) {
+        Some((c, at)) if (at[0] - c[0]) * (at[1] - c[1]) < 0.0 => "nesw-resize",
+        _ => "nwse-resize",
+    }
 }
 
 /// Copies editor state into the chrome's signals. Call with no borrow held.
 pub fn sync(sh: &Shared) {
-    let (ui, status, peers, rev, tool, selected, text, floor, dimension, styled) = {
+    let (ui, status, peers, rev, tool, selected, text, floor, layout, flat, styled, height) = {
         let ed = sh.borrow();
         let status = match (ed.collab.online(), ed.collab.replica()) {
             (true, _) => "online".to_string(),
@@ -689,10 +848,15 @@ pub fn sync(sh: &Shared) {
             ed.state.selection.len(),
             text,
             ed.floors.map(|f| f.level),
-            ed.dimension,
+            ed.layout,
+            ed.flat_view,
             style::styled(ed.doc(), &ed.state.selection)
                 .first()
                 .and_then(|n| style::of(&ed.scene, *n)),
+            ed.state
+                .selection
+                .iter()
+                .find_map(|n| elevation::of(ed.doc(), *n)),
         )
     };
     set(ui.status, status);
@@ -702,8 +866,10 @@ pub fn sync(sh: &Shared) {
     set(ui.selected, selected);
     set(ui.text, text);
     set(ui.floor, floor);
-    set(ui.dimension, dimension);
+    set(ui.layout, layout);
+    set(ui.flat, flat);
     set(ui.style, styled);
+    set(ui.elevation, height);
 }
 
 /// Opens a socket to the room and keeps reopening it with backoff.

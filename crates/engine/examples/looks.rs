@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             time: STILL_TIME,
             ..holo
         };
-        off.draw(&list, &camera, &holo);
+        off.draw(&list, &camera, engine::Style::Hologram, &holo);
         let rgba = off.read();
         let path = out.join(format!("look_{name}.png"));
         write_png(&path, SIZE[0], SIZE[1], &rgba)?;
@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         time: STILL_TIME,
         ..HoloParams::default()
     };
-    off.draw(&list, &closeup, &holo);
+    off.draw(&list, &closeup, engine::Style::Hologram, &holo);
     let path = out.join("look_text_closeup.png");
     write_png(&path, SIZE[0], SIZE[1], &off.read())?;
     println!("{}", path.display());
@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             time: t * SECONDS,
             ..HoloParams::default()
         };
-        off.draw(&list, &camera, &holo);
+        off.draw(&list, &camera, engine::Style::Hologram, &holo);
         write_png(
             &frames.join(format!("{i:04}.png")),
             SIZE[0],

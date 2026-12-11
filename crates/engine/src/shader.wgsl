@@ -144,8 +144,16 @@ fn vs_floor(@builtin(vertex_index) vi: u32) -> FloorOut {
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
     );
     let local = corners[vi] * g.grid.w;
+    // The grid's plane is normal to axis stage2.w; grid.xyz already sits on it.
+    var p = vec3<f32>(local, 0.0);
+    let normal = u32(g.stage2.w + 0.5);
+    if normal == 0u {
+        p = vec3<f32>(0.0, local.x, local.y);
+    } else if normal == 1u {
+        p = vec3<f32>(local.x, 0.0, local.y);
+    }
     var o: FloorOut;
-    o.clip = g.view_proj * vec4<f32>(g.grid.xyz + vec3<f32>(local, -0.01), 1.0);
+    o.clip = g.view_proj * vec4<f32>(g.grid.xyz + p, 1.0);
     o.local = local;
     return o;
 }

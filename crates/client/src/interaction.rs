@@ -19,7 +19,7 @@ use engine::camera::{Ray, View};
 use engine::pick::{Hit, on_plane};
 use glam::DVec3;
 
-use crate::camera::Dimension;
+use crate::camera::Sight;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -73,41 +73,53 @@ pub struct Pointer {
     pub mods: Mods,
 }
 
-/// A corner of a box's footprint: on the high side of X, and of Y, or not.
+/// A corner of a box's outline in a view plane: on the high side of the
+/// plane's first axis (u), and of its second (v), or not. The axes are the
+/// two that are not the plane's normal, in x, y, z order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Corner {
-    pub high_x: bool,
-    pub high_y: bool,
+    pub high_u: bool,
+    pub high_v: bool,
 }
 
 impl Corner {
     pub const ALL: [Corner; 4] = [
         Corner {
-            high_x: false,
-            high_y: false,
+            high_u: false,
+            high_v: false,
         },
         Corner {
-            high_x: true,
-            high_y: false,
+            high_u: true,
+            high_v: false,
         },
         Corner {
-            high_x: true,
-            high_y: true,
+            high_u: true,
+            high_v: true,
         },
         Corner {
-            high_x: false,
-            high_y: true,
+            high_u: false,
+            high_v: true,
         },
     ];
 }
 
-/// A resize handle: one corner of a selected node's footprint, at `at` in
-/// the world.
+/// A resize handle: one corner of a selected node's outline as seen from
+/// the flat view whose viewer-facing face is `facing`, at `at` in the world.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Handle {
     pub node: NodeId,
     pub corner: Corner,
+    pub facing: Face,
     pub at: DVec3,
+}
+
+/// The two axes in the plane normal to `face`, in x, y, z order.
+pub fn in_plane(face: Face) -> [usize; 2] {
+    match face_axis(face) {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -213,10 +225,11 @@ pub enum Mode {
         at: DVec3,
         delta: i32,
     },
-    /// Slides on the work plane, or along its normal when `normal`.
+    /// Slides on the work plane, or along the normal of the pressed face when
+    /// `out_of` is set (Shift-drag in 3D).
     Dragging {
         grab: Grab,
-        normal: bool,
+        out_of: Option<Face>,
         /// A shift-press on an already selected node deselects it if the
         /// pointer never moves.
         toggle: Option<NodeId>,
@@ -225,12 +238,12 @@ pub enum Mode {
         axis: Axis,
         grab: Grab,
     },
-    /// Drags one corner of `handle.node`'s footprint; the opposite corner
-    /// stays put.
+    /// Drags one corner of `handle.node`'s outline in the view plane; the
+    /// opposite corner stays put.
     Resizing {
         handle: Handle,
         start: CellBox,
-        /// Cells the corner has moved along X and Y, as written.
+        /// Cells the corner has moved along the plane's two axes, as written.
         delta: [i32; 2],
     },
     Connecting {
@@ -281,8 +294,9 @@ pub struct Ctx<'a> {
     pub doc: &'a Doc,
     /// Prototype B: the work plane is fixed to the active floor.
     pub locked: Option<WorkPlane>,
-    /// 2D has no orbit, axis views, push/pull, or moves off the ground plane.
-    pub dimension: Dimension,
+    /// The pane the gesture is in. Flat views have no orbit, axis views,
+    /// push/pull, or moves out of their view plane.
+    pub sight: Sight,
 }
 
 const ORBIT_PER_PX: f64 = 0.006;
@@ -304,9 +318,9 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
             mode
         }
 
-        (Mode::Idle, Event::Down(Button::Secondary, p)) => match cx.dimension {
-            Dimension::Two => Mode::Panning { last: p.px },
-            Dimension::Three => Mode::Orbiting { last: p.px },
+        (Mode::Idle, Event::Down(Button::Secondary, p)) => match cx.sight {
+            Sight::Flat(_) => Mode::Panning { last: p.px },
+            Sight::Orbit => Mode::Orbiting { last: p.px },
         },
         (Mode::Idle, Event::Down(Button::Middle, p)) => Mode::Panning { last: p.px },
         (Mode::Idle, Event::Down(Button::Primary, p)) if p.mods.space => {
@@ -411,21 +425,22 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
         (
             Mode::Dragging {
                 grab,
-                normal,
+                out_of,
                 toggle,
             },
             Event::Move(p),
         ) => {
-            let now = if normal {
-                let n = face_dir(plane.normal);
+            let now = if let Some(face) = out_of {
+                let n = face_dir(face);
                 along(&p.ray, grab.at, n).map_or(grab.delta, |s| scaled(n, s))
             } else {
-                slide(&p.ray, grab.at, plane.normal).unwrap_or(grab.delta)
+                let on = cx.sight.facing().unwrap_or(plane.normal);
+                slide(&p.ray, grab.at, on).unwrap_or(grab.delta)
             };
             let toggle = toggle.filter(|_| now == CellVec::default());
             Mode::Dragging {
                 grab: moved(grab, now, &mut out),
-                normal,
+                out_of,
                 toggle,
             }
         }
@@ -521,7 +536,7 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
             Mode::Idle
         }
         (mode, Event::Key(Key::View(v)))
-            if cx.dimension == Dimension::Three && !matches!(mode, Mode::EditingText { .. }) =>
+            if cx.sight == Sight::Orbit && !matches!(mode, Mode::EditingText { .. }) =>
         {
             out.push(Command::Camera(CamOp::Snap(v)));
             mode
@@ -568,7 +583,7 @@ fn press(
             }
         }
         Tool::PushPull => {
-            let Some(hit) = p.hit.filter(|_| cx.dimension == Dimension::Three) else {
+            let Some(hit) = p.hit.filter(|_| cx.sight == Sight::Orbit) else {
                 return Mode::Idle;
             };
             let node = hit.id.selects();
@@ -626,7 +641,11 @@ fn press(
                 }
                 return Mode::Dragging {
                     grab: grab(cx.doc, selection, hit.point),
-                    normal: p.mods.shift && cx.dimension == Dimension::Three,
+                    // The face pressed, not the work plane: that plane is
+                    // wherever the last shape was drawn. A hit with no flat
+                    // face (a curved side) lifts.
+                    out_of: (p.mods.shift && cx.sight == Sight::Orbit)
+                        .then(|| hit.face().unwrap_or(Face::PosZ)),
                     toggle: (was && p.mods.shift).then_some(node),
                 };
             }
@@ -649,11 +668,25 @@ fn press(
 }
 
 /// The plane a new shape lands on: the floor lock, else the face under the
-/// pointer, else the ground. 2D only lands on faces looking up.
+/// pointer, else the sight's own plane.
 fn work_plane(p: &Pointer, cx: Ctx) -> WorkPlane {
-    let flat = |w: &WorkPlane| cx.dimension == Dimension::Three || w.normal == Face::PosZ;
-    cx.locked
-        .or_else(|| p.hit.as_ref().and_then(face_plane).filter(flat))
+    plane_from(
+        cx.sight,
+        cx.locked
+            .into_iter()
+            .chain(p.hit.as_ref().and_then(face_plane)),
+    )
+}
+
+/// The first of `candidates` that `sight` can draw on, else its own plane:
+/// a flat view only draws on planes facing the viewer, through the origin
+/// when nothing else fits; the 3D view takes any plane, else the ground.
+pub fn plane_from(sight: Sight, candidates: impl IntoIterator<Item = WorkPlane>) -> WorkPlane {
+    let fits = |w: &WorkPlane| sight.facing().is_none_or(|f| w.normal == f);
+    candidates
+        .into_iter()
+        .find(fits)
+        .or(sight.plane())
         .unwrap_or(GROUND)
 }
 
@@ -764,7 +797,7 @@ fn endpoint(p: &Pointer, cx: Ctx, plane: &WorkPlane) -> (Endpoint, DVec3) {
             return (Endpoint::Node(node), center(b));
         }
     }
-    let on = cx.locked.unwrap_or(*plane);
+    let on = plane_from(cx.sight, cx.locked.into_iter().chain([*plane]));
     match on_plane(&p.ray, &on) {
         Some((pt, _)) => (Endpoint::Free(cells(pt)), pt.round()),
         None => (Endpoint::Free(CellVec::default()), DVec3::ZERO),
@@ -826,66 +859,86 @@ pub fn drawn(normal: Face, a: CellVec, b: CellVec) -> CellBox {
 fn pulled(node: NodeId, face: Face, start: CellBox, delta: i32) -> Vec<Change> {
     let k = face_axis(face);
     let size = Extent(extent(start, k).saturating_add_signed(delta));
-    let mut out = vec![Change::set(
-        node,
-        match k {
-            0 => Attr::W(size),
-            1 => Attr::H(size),
-            _ => Attr::D(size),
-        },
-    )];
+    let mut out = vec![Change::set(node, extent_attr(k, size))];
     if face_sign(face) < 0.0 {
-        let min = |c: Cell| Cell(c.0.saturating_sub(delta));
+        let min = [start.min.x, start.min.y, start.min.z][k];
         out.push(Change::set(
             node,
-            match k {
-                0 => Attr::X(min(start.min.x)),
-                1 => Attr::Y(min(start.min.y)),
-                _ => Attr::Z(min(start.min.z)),
-            },
+            min_attr(k, Cell(min.0.saturating_sub(delta))),
         ));
     }
     out
 }
 
-/// Whole cells the pointer has carried `handle`'s corner across the
-/// horizontal plane through it, held so neither side shrinks below a cell.
+/// Whole cells the pointer has carried `handle`'s corner across the view
+/// plane through it, along the plane's two axes, held so neither side
+/// shrinks below a cell. An axis with no extent is free either way.
 fn corner_offset(ray: &Ray, handle: Handle, start: CellBox) -> Option<[i32; 2]> {
-    if ray.dir.z.abs() < 1e-9 {
+    let n = face_dir(handle.facing);
+    let denom = ray.dir.dot(n);
+    if denom.abs() < 1e-9 {
         return None;
     }
-    let t = (handle.at.z - ray.origin.z) / ray.dir.z;
+    let t = (handle.at - ray.origin).dot(n) / denom;
     let d = ray.at(t) - handle.at;
-    let clamp = |v: f64, size: u32, high: bool| {
-        let v = v.round() as i32;
-        let room = size as i32 - 1;
-        if high { v.max(-room) } else { v.min(room) }
+    let clamp = |k: usize, high: bool| {
+        let v = d[k].round() as i32;
+        let room = extent(start, k) as i32 - 1;
+        match (room, high) {
+            (-1, _) => v,
+            (_, true) => v.max(-room),
+            (_, false) => v.min(room),
+        }
     };
+    let [u, v] = in_plane(handle.facing);
     Some([
-        clamp(d.x, start.w.0, handle.corner.high_x),
-        clamp(d.y, start.h.0, handle.corner.high_y),
+        clamp(u, handle.corner.high_u),
+        clamp(v, handle.corner.high_v),
     ])
 }
 
-/// Resize writes: a high corner grows the extent; a low corner moves the min
-/// and shrinks the extent, so the opposite corner stays put.
-fn resized(handle: Handle, start: CellBox, [dx, dy]: [i32; 2]) -> Vec<Change> {
+/// Resize writes on the view plane's two axes: a high corner grows the
+/// extent; a low corner moves the min and shrinks the extent, so the
+/// opposite corner stays put. On an axis with no extent the two corners
+/// coincide, so the drag's sign picks the side to grow.
+fn resized(handle: Handle, start: CellBox, [du, dv]: [i32; 2]) -> Vec<Change> {
     let node = handle.node;
-    let side = |min: Cell, size: Extent, d: i32, high: bool| {
+    let side = |k: usize, d: i32, high: bool| {
+        let (min, size) = ([start.min.x, start.min.y, start.min.z][k], extent(start, k));
+        if size == 0 {
+            return (Cell(min.0 + d.min(0)), Extent(d.unsigned_abs()));
+        }
         if high {
-            (min, Extent(size.0.saturating_add_signed(d)))
+            (min, Extent(size.saturating_add_signed(d)))
         } else {
-            (Cell(min.0 + d), Extent(size.0.saturating_add_signed(-d)))
+            (Cell(min.0 + d), Extent(size.saturating_add_signed(-d)))
         }
     };
-    let (x, w) = side(start.min.x, start.w, dx, handle.corner.high_x);
-    let (y, h) = side(start.min.y, start.h, dy, handle.corner.high_y);
+    let [u, v] = in_plane(handle.facing);
+    let (umin, uext) = side(u, du, handle.corner.high_u);
+    let (vmin, vext) = side(v, dv, handle.corner.high_v);
     vec![
-        Change::set(node, Attr::X(x)),
-        Change::set(node, Attr::Y(y)),
-        Change::set(node, Attr::W(w)),
-        Change::set(node, Attr::H(h)),
+        Change::set(node, min_attr(u, umin)),
+        Change::set(node, min_attr(v, vmin)),
+        Change::set(node, extent_attr(u, uext)),
+        Change::set(node, extent_attr(v, vext)),
     ]
+}
+
+fn min_attr(k: usize, c: Cell) -> Attr {
+    match k {
+        0 => Attr::X(c),
+        1 => Attr::Y(c),
+        _ => Attr::Z(c),
+    }
+}
+
+fn extent_attr(k: usize, e: Extent) -> Attr {
+    match k {
+        0 => Attr::W(e),
+        1 => Attr::H(e),
+        _ => Attr::D(e),
+    }
 }
 
 fn extent(b: CellBox, k: usize) -> u32 {
@@ -1041,6 +1094,8 @@ mod tests {
     use doc::{Prop, PropKey, Write};
     use engine::demo::Builder;
 
+    const TOP: Sight = Sight::Flat(View::Top);
+
     fn ray(from: [f64; 3], to: [f64; 3]) -> Ray {
         let (o, t) = (DVec3::from(from), DVec3::from(to));
         Ray {
@@ -1076,11 +1131,11 @@ mod tests {
     }
 
     fn run(b: &Builder, tool: Tool, state: State, events: Vec<Event>) -> (State, Vec<Command>) {
-        run_in(Dimension::Three, b, tool, state, events)
+        run_in(Sight::Orbit, b, tool, state, events)
     }
 
     fn run_in(
-        dimension: Dimension,
+        sight: Sight,
         b: &Builder,
         tool: Tool,
         state: State,
@@ -1089,7 +1144,7 @@ mod tests {
         let cx = Ctx {
             doc: b.doc(),
             locked: None,
-            dimension,
+            sight,
         };
         events
             .into_iter()
@@ -1263,27 +1318,39 @@ mod tests {
         );
     }
 
+    fn shifted(mut p: Pointer) -> Pointer {
+        p.mods.shift = true;
+        p
+    }
+
     #[test]
-    fn shift_drag_moves_only_along_the_work_plane_normal() {
+    fn shift_drag_on_the_top_face_moves_only_up_and_down() {
         let mut b = Builder::new();
         let block = boxed(&mut b, [4, 4, 0], [2, 2, 2]);
-        let side = |x: f64, z: f64| Pointer {
-            ray: ray([x, -20.0, z], [x, 0.0, z]),
-            mods: Mods {
-                shift: true,
-                space: false,
-            },
-            ..above(0.0, 0.0)
+        let side = |x: f64, z: f64| {
+            shifted(Pointer {
+                ray: ray([x, -20.0, z], [x, 0.0, z]),
+                ..above(0.0, 0.0)
+            })
         };
-        let down = hitting(side(5.0, 1.0), block, DVec3::NEG_Y, [5.0, 4.0, 1.0]);
+        // The work plane was left on a wall by an earlier draw. The pressed
+        // face decides, not that plane.
+        let wall = State {
+            plane: WorkPlane {
+                origin: CellVec::new(4, 4, 0),
+                normal: Face::NegY,
+            },
+            ..State::default()
+        };
+        let down = hitting(side(5.0, 2.0), block, DVec3::Z, [5.0, 5.0, 2.0]);
         let (s, cmds) = run(
             &b,
             Tool::Select,
-            State::default(),
+            wall,
             vec![
                 Event::Down(Button::Primary, down),
-                Event::Move(side(9.0, 4.2)),
-                Event::Up(side(9.0, 4.2)),
+                Event::Move(side(9.0, 5.2)),
+                Event::Up(side(9.0, 5.2)),
             ],
         );
         assert_eq!(s.selection, vec![block]);
@@ -1295,6 +1362,37 @@ mod tests {
                 Change::set(block, Attr::Z(Cell(3))),
             ]],
             "the 4-cell sideways motion is ignored, the 3-cell rise is kept"
+        );
+    }
+
+    #[test]
+    fn shift_drag_on_a_side_face_moves_out_of_that_face() {
+        let mut b = Builder::new();
+        let block = boxed(&mut b, [4, 4, 0], [2, 2, 2]);
+        let down = hitting(
+            shifted(above(5.0, 4.0)),
+            block,
+            DVec3::NEG_Y,
+            [5.0, 4.0, 1.0],
+        );
+        let (_, cmds) = run(
+            &b,
+            Tool::Select,
+            State::default(),
+            vec![
+                Event::Down(Button::Primary, down),
+                Event::Move(shifted(above(7.0, 1.0))),
+                Event::Up(shifted(above(7.0, 1.0))),
+            ],
+        );
+        assert_eq!(
+            sets(&cmds),
+            vec![vec![
+                Change::set(block, Attr::X(Cell(4))),
+                Change::set(block, Attr::Y(Cell(1))),
+                Change::set(block, Attr::Z(Cell(0))),
+            ]],
+            "the 2-cell motion along X is ignored, the 3 cells out of the -Y face are kept"
         );
     }
 
@@ -1676,10 +1774,10 @@ mod tests {
     }
 
     #[test]
-    fn in_2d_right_drag_pans_and_the_axis_views_do_nothing() {
+    fn in_top_view_right_drag_pans_and_the_axis_views_do_nothing() {
         let b = Builder::new();
         let (s, cmds) = run_in(
-            Dimension::Two,
+            TOP,
             &b,
             Tool::Select,
             State::default(),
@@ -1698,12 +1796,12 @@ mod tests {
     }
 
     #[test]
-    fn in_2d_push_pull_writes_nothing() {
+    fn in_top_view_push_pull_writes_nothing() {
         let mut b = Builder::new();
         let tile = boxed(&mut b, [0, 0, 0], [2, 2, 0]);
         let down = hitting(above(1.0, 1.0), tile, DVec3::Z, [1.0, 1.0, 0.0]);
         let (s, cmds) = run_in(
-            Dimension::Two,
+            TOP,
             &b,
             Tool::PushPull,
             State::default(),
@@ -1718,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    fn in_2d_shift_drag_slides_on_the_ground() {
+    fn in_top_view_shift_drag_slides_on_the_ground() {
         let mut b = Builder::new();
         let block = boxed(&mut b, [4, 4, 0], [2, 2, 2]);
         let shifted = |x: f64, y: f64| Pointer {
@@ -1730,7 +1828,7 @@ mod tests {
         };
         let down = hitting(shifted(5.0, 5.0), block, DVec3::Z, [5.0, 5.0, 2.0]);
         let (_, cmds) = run_in(
-            Dimension::Two,
+            TOP,
             &b,
             Tool::Select,
             State::default(),
@@ -1751,12 +1849,12 @@ mod tests {
     }
 
     #[test]
-    fn in_2d_drawing_on_a_side_face_lands_on_the_ground() {
+    fn in_top_view_drawing_on_a_side_face_lands_on_the_ground() {
         let mut b = Builder::new();
         let block = boxed(&mut b, [0, 0, 0], [3, 3, 3]);
         let down = hitting(above(3.0, 1.0), block, DVec3::X, [3.0, 1.0, 1.0]);
         let (s, _) = run_in(
-            Dimension::Two,
+            TOP,
             &b,
             Tool::Draw(Profile::Rect),
             State::default(),
@@ -1775,6 +1873,7 @@ mod tests {
         let handle = Handle {
             node,
             corner,
+            facing: Face::PosZ,
             at: DVec3::new(at[0], at[1], 0.0),
         };
         let down = Pointer {
@@ -1786,7 +1885,7 @@ mod tests {
             ..State::default()
         };
         let (s, cmds) = run_in(
-            Dimension::Two,
+            TOP,
             b,
             Tool::Select,
             state,
@@ -1814,8 +1913,8 @@ mod tests {
         let mut b = Builder::new();
         let n = boxed(&mut b, [2, 2, 0], [4, 3, 0]);
         let high = Corner {
-            high_x: true,
-            high_y: true,
+            high_u: true,
+            high_v: true,
         };
         let cmds = resize(&b, n, high, [6.0, 5.0], [8.2, 6.9]);
         assert_eq!(sets(&cmds), vec![footprint(2, 2, 6, 5, n)]);
@@ -1826,8 +1925,8 @@ mod tests {
         let mut b = Builder::new();
         let n = boxed(&mut b, [2, 2, 0], [4, 3, 0]);
         let low = Corner {
-            high_x: false,
-            high_y: false,
+            high_u: false,
+            high_v: false,
         };
         let cmds = resize(&b, n, low, [2.0, 2.0], [0.9, 3.1]);
         assert_eq!(sets(&cmds), vec![footprint(1, 3, 5, 2, n)]);
@@ -1838,8 +1937,8 @@ mod tests {
         let mut b = Builder::new();
         let n = boxed(&mut b, [2, 2, 0], [4, 3, 0]);
         let mixed = Corner {
-            high_x: true,
-            high_y: false,
+            high_u: true,
+            high_v: false,
         };
         let cmds = resize(&b, n, mixed, [6.0, 2.0], [-10.0, 20.0]);
         assert_eq!(sets(&cmds), vec![footprint(2, 4, 1, 1, n)]);
@@ -1850,13 +1949,14 @@ mod tests {
         let mut b = Builder::new();
         let n = boxed(&mut b, [0, 0, 0], [2, 2, 0]);
         let corner = Corner {
-            high_x: true,
-            high_y: true,
+            high_u: true,
+            high_v: true,
         };
         let down = Pointer {
             handle: Some(Handle {
                 node: n,
                 corner,
+                facing: Face::PosZ,
                 at: DVec3::new(2.0, 2.0, 0.0),
             }),
             ..above(2.0, 2.0)
@@ -1866,7 +1966,7 @@ mod tests {
             ..State::default()
         };
         let (s, cmds) = run_in(
-            Dimension::Two,
+            TOP,
             &b,
             Tool::Select,
             state,
@@ -1878,5 +1978,216 @@ mod tests {
         );
         assert_eq!(s.mode, Mode::Idle);
         assert_eq!(cmds.last(), Some(&Command::Abort));
+    }
+
+    const FRONT: Sight = Sight::Flat(View::Front);
+
+    /// A pointer looking along +Y from the front onto point (x, _, z).
+    fn ahead(x: f64, z: f64) -> Pointer {
+        Pointer {
+            ray: ray([x, -50.0, z], [x, 0.0, z]),
+            ..above(x, z)
+        }
+    }
+
+    #[test]
+    fn in_a_front_view_dragging_on_empty_space_draws_on_the_y0_plane() {
+        let b = Builder::new();
+        let (s, cmds) = run_in(
+            FRONT,
+            &b,
+            Tool::Draw(Profile::Rect),
+            State::default(),
+            vec![
+                Event::Down(Button::Primary, ahead(1.5, 2.5)),
+                Event::Move(ahead(4.5, 5.5)),
+                Event::Up(ahead(4.5, 5.5)),
+            ],
+        );
+        assert_eq!(s.plane, FRONT.plane().unwrap());
+        assert_eq!(
+            cmds[0],
+            Command::Doc(DocOp::Create {
+                profile: Profile::Rect,
+                axis: Axis::Y,
+                bounds: CellBox {
+                    min: CellVec::new(1, 0, 2),
+                    w: Extent(4),
+                    h: Extent(0),
+                    d: Extent(4),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn in_a_front_view_a_front_face_takes_the_drawing_and_a_top_face_does_not() {
+        let mut b = Builder::new();
+        let block = boxed(&mut b, [0, 3, 0], [4, 2, 4]);
+        let front = hitting(ahead(1.5, 1.5), block, -DVec3::Y, [1.5, 3.0, 1.5]);
+        let (s, cmds) = run_in(
+            FRONT,
+            &b,
+            Tool::Draw(Profile::Rect),
+            State::default(),
+            vec![
+                Event::Down(Button::Primary, front),
+                Event::Up(ahead(2.5, 2.5)),
+            ],
+        );
+        assert_eq!(s.plane.normal, Face::NegY);
+        assert!(
+            matches!(&cmds[0], Command::Doc(DocOp::Create { bounds, .. }) if bounds.min.y == Cell(3)),
+            "drawn on the face at y = 3: {cmds:?}"
+        );
+
+        let top = hitting(ahead(1.5, 4.0), block, DVec3::Z, [1.5, 4.0, 4.0]);
+        let (s, _) = run_in(
+            FRONT,
+            &b,
+            Tool::Draw(Profile::Rect),
+            State::default(),
+            vec![Event::Down(Button::Primary, top)],
+        );
+        assert_eq!(s.plane, FRONT.plane().unwrap(), "the top face is edge-on");
+    }
+
+    #[test]
+    fn in_a_front_view_a_plain_drag_moves_in_x_and_z_only() {
+        let mut b = Builder::new();
+        let block = boxed(&mut b, [4, 4, 0], [2, 2, 2]);
+        let down = hitting(ahead(5.0, 1.0), block, -DVec3::Y, [5.0, 4.0, 1.0]);
+        let (_, cmds) = run_in(
+            FRONT,
+            &b,
+            Tool::Select,
+            State::default(),
+            vec![
+                Event::Down(Button::Primary, down),
+                Event::Move(ahead(8.0, 3.0)),
+                Event::Up(ahead(8.0, 3.0)),
+            ],
+        );
+        assert_eq!(
+            sets(&cmds),
+            vec![vec![
+                Change::set(block, Attr::X(Cell(7))),
+                Change::set(block, Attr::Y(Cell(4))),
+                Change::set(block, Attr::Z(Cell(2))),
+            ]]
+        );
+    }
+
+    #[test]
+    fn in_a_front_view_a_corner_handle_resizes_x_and_z() {
+        let mut b = Builder::new();
+        let n = boxed(&mut b, [2, 0, 2], [4, 1, 3]);
+        let handle = Handle {
+            node: n,
+            corner: Corner {
+                high_u: true,
+                high_v: true,
+            },
+            facing: Face::NegY,
+            at: DVec3::new(6.0, 0.0, 5.0),
+        };
+        let down = Pointer {
+            handle: Some(handle),
+            ..ahead(6.0, 5.0)
+        };
+        let state = State {
+            selection: vec![n],
+            ..State::default()
+        };
+        let (_, cmds) = run_in(
+            FRONT,
+            &b,
+            Tool::Select,
+            state,
+            vec![
+                Event::Down(Button::Primary, down),
+                Event::Move(ahead(8.2, 6.9)),
+                Event::Up(ahead(8.2, 6.9)),
+            ],
+        );
+        assert_eq!(
+            sets(&cmds),
+            vec![vec![
+                Change::set(n, Attr::X(Cell(2))),
+                Change::set(n, Attr::Z(Cell(2))),
+                Change::set(n, Attr::W(Extent(6))),
+                Change::set(n, Attr::D(Extent(5))),
+            ]]
+        );
+    }
+
+    /// Drags the handle at `at` on the Front view of a 4x3 ground tile at
+    /// (2, 0, 0) through each of `path` (x, z).
+    fn thicken(high_v: bool, at: [f64; 2], path: &[[f64; 2]]) -> (NodeId, Vec<Vec<Change>>) {
+        let mut b = Builder::new();
+        let n = boxed(&mut b, [2, 0, 0], [4, 3, 0]);
+        let handle = Handle {
+            node: n,
+            corner: Corner {
+                high_u: true,
+                high_v,
+            },
+            facing: Face::NegY,
+            at: DVec3::new(at[0], 0.0, at[1]),
+        };
+        let down = Pointer {
+            handle: Some(handle),
+            ..ahead(at[0], at[1])
+        };
+        let state = State {
+            selection: vec![n],
+            ..State::default()
+        };
+        let mut events = vec![Event::Down(Button::Primary, down)];
+        events.extend(path.iter().map(|p| Event::Move(ahead(p[0], p[1]))));
+        let (_, cmds) = run_in(FRONT, &b, Tool::Select, state, events);
+        (n, sets(&cmds))
+    }
+
+    #[test]
+    fn in_a_front_view_dragging_an_edge_on_tiles_handle_up_gives_it_height() {
+        let (n, writes) = thicken(false, [6.0, 0.0], &[[6.1, 3.2]]);
+        assert_eq!(
+            writes,
+            vec![vec![
+                Change::set(n, Attr::X(Cell(2))),
+                Change::set(n, Attr::Z(Cell(0))),
+                Change::set(n, Attr::W(Extent(4))),
+                Change::set(n, Attr::D(Extent(3))),
+            ]]
+        );
+    }
+
+    #[test]
+    fn in_a_front_view_dragging_an_edge_on_tiles_handle_down_grows_it_below() {
+        let (n, writes) = thicken(true, [6.0, 0.0], &[[5.9, -2.1]]);
+        assert_eq!(
+            writes,
+            vec![vec![
+                Change::set(n, Attr::X(Cell(2))),
+                Change::set(n, Attr::Z(Cell(-2))),
+                Change::set(n, Attr::W(Extent(4))),
+                Change::set(n, Attr::D(Extent(2))),
+            ]]
+        );
+    }
+
+    #[test]
+    fn dragging_an_edge_on_tiles_handle_back_to_its_plane_flattens_it_again() {
+        let (n, writes) = thicken(true, [6.0, 0.0], &[[6.0, 2.0], [6.0, 0.2]]);
+        assert_eq!(
+            writes.last(),
+            Some(&vec![
+                Change::set(n, Attr::X(Cell(2))),
+                Change::set(n, Attr::Z(Cell(0))),
+                Change::set(n, Attr::W(Extent(4))),
+                Change::set(n, Attr::D(Extent(0))),
+            ])
+        );
     }
 }

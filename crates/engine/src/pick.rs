@@ -373,7 +373,7 @@ mod tests {
         let (b, ids) = showcase(&rack());
         let scene = Scene::build(b.doc(), ids.canvas);
         let mut cam = tilted(DVec3::new(-3.0, 7.5, 1.5));
-        cam.snap(View::Side);
+        cam.snap(View::Right);
         let hit = pick(&scene, &cam.ray([512.0, 384.0], SIZE)).unwrap();
         assert_eq!((hit.id.node, hit.face()), (ids.hex, Some(Face::PosX)));
     }

@@ -46,15 +46,23 @@ pub enum Projection {
     Orthographic,
 }
 
-/// The number-key views. Each looks straight down one axis.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// The axis views. Each looks straight down one axis.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     /// Down -Z, with +Y up on screen.
     Top,
     /// Along +Y from the -Y side, with +Z up.
     Front,
     /// Along -X from the +X side, with +Z up.
-    Side,
+    Right,
+    /// Along -Y from the +Y side, with +Z up.
+    Back,
+    /// Along +X from the -X side, with +Z up.
+    Left,
+}
+
+impl View {
+    pub const ALL: [View; 5] = [View::Top, View::Front, View::Right, View::Back, View::Left];
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -243,7 +251,9 @@ impl Camera {
         (self.yaw, self.pitch) = match view {
             View::Top => (-FRAC_PI_2, FRAC_PI_2),
             View::Front => (-FRAC_PI_2, 0.0),
-            View::Side => (0.0, 0.0),
+            View::Right => (0.0, 0.0),
+            View::Back => (FRAC_PI_2, 0.0),
+            View::Left => (std::f64::consts::PI, 0.0),
         };
     }
 
@@ -487,7 +497,9 @@ mod tests {
         for (v, fwd, up) in [
             (View::Top, -DVec3::Z, DVec3::Y),
             (View::Front, DVec3::Y, DVec3::Z),
-            (View::Side, -DVec3::X, DVec3::Z),
+            (View::Right, -DVec3::X, DVec3::Z),
+            (View::Back, -DVec3::Y, DVec3::Z),
+            (View::Left, DVec3::X, DVec3::Z),
         ] {
             c.snap(v);
             let b = c.basis();

@@ -153,7 +153,7 @@ fn bench(c: &mut Criterion) {
     let holo = HoloParams::default();
     let mut cam = overview();
     list.encode(&scene, &cam, SIZE);
-    off.draw(&list, &cam, &holo);
+    off.draw(&list, &cam, engine::Style::Hologram, &holo);
     let shot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/snapshots/bench_100k.png");
     engine::write_png(&shot, SIZE[0], SIZE[1], &off.read()).expect("write bench snapshot");
@@ -164,7 +164,7 @@ fn bench(c: &mut Criterion) {
                 cam.orbit(0.01, 0.0);
                 list.encode(&scene, &cam, SIZE);
                 let t = Instant::now();
-                off.draw(&list, &cam, &holo);
+                off.draw(&list, &cam, engine::Style::Hologram, &holo);
                 off.gpu.wait();
                 total += t.elapsed();
             }
@@ -183,7 +183,7 @@ fn bench(c: &mut Criterion) {
 
     let mut cam = closeup();
     list.encode(&scene, &cam, SIZE);
-    off.draw(&list, &cam, &holo);
+    off.draw(&list, &cam, engine::Style::Hologram, &holo);
     let shot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/snapshots/bench_closeup.png");
     engine::write_png(&shot, SIZE[0], SIZE[1], &off.read()).expect("write bench snapshot");
@@ -194,7 +194,7 @@ fn bench(c: &mut Criterion) {
                 cam.orbit(0.01, 0.0);
                 list.encode(&scene, &cam, SIZE);
                 let t = Instant::now();
-                off.draw(&list, &cam, &holo);
+                off.draw(&list, &cam, engine::Style::Hologram, &holo);
                 off.gpu.wait();
                 total += t.elapsed();
             }

@@ -35,7 +35,7 @@ struct Globals {
     // xyz: projector centre on the ground, relative to the eye. w: radius.
     stage: vec4<f32>,
     // x: cone height. y: ground height in world cells. z: 1 for the flat
-    // style, 0 for the hologram.
+    // style, 0 for the hologram. w: the axis normal to the grid, 0 1 or 2.
     stage2: vec4<f32>,
     holo: Holo,
 };

@@ -20,11 +20,11 @@ use doc::Rgba;
 use glam::{DVec3, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
-use crate::camera::Camera;
+use crate::camera::{Camera, ORTHO_REACH, Projection};
 use crate::encode::{Batch, DrawList, GlyphInstance, Instance};
 use crate::holo::HoloParams;
 use crate::mesh;
-use crate::scene::to_linear;
+use crate::scene::{Scene, to_linear};
 use crate::text::ATLAS_SIZE;
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -100,11 +100,12 @@ struct Targets {
     composite: wgpu::BindGroup,
 }
 
-/// The view a frame lands in, and its size in pixels.
+/// The view a frame lands in, and the rect of it the frame fills: x, y,
+/// width, height in pixels.
 #[derive(Copy, Clone, Debug)]
 pub struct Output<'a> {
     pub view: &'a wgpu::TextureView,
-    pub size: [u32; 2],
+    pub rect: [u32; 4],
 }
 
 /// What one frame draws: the encoded scene, the view, and the look.
@@ -113,6 +114,16 @@ pub struct Frame<'a> {
     pub list: &'a DrawList,
     pub camera: &'a Camera,
     pub holo: &'a HoloParams,
+    pub style: Style,
+}
+
+/// One region of the output drawn from one camera.
+#[derive(Copy, Clone, Debug)]
+pub struct Pane<'a> {
+    /// x, y, width, height in device pixels.
+    pub rect: [u32; 4],
+    pub camera: &'a Camera,
+    pub style: Style,
 }
 
 /// How a frame is shaded.
@@ -163,8 +174,9 @@ pub struct Renderer {
     atlas_group: wgpu::BindGroup,
     /// The `Atlas::version` last uploaded.
     atlas_version: u64,
-    targets: Option<Targets>,
-    style: Style,
+    /// One set per pane, so panes of different sizes do not rebuild them
+    /// every frame.
+    targets: Vec<Targets>,
 }
 
 impl Renderer {
@@ -538,14 +550,8 @@ impl Renderer {
             atlas,
             atlas_group,
             atlas_version: 0,
-            targets: None,
-            style: Style::default(),
+            targets: Vec::new(),
         }
-    }
-
-    /// The style every later frame draws in.
-    pub fn set_style(&mut self, style: Style) {
-        self.style = style;
     }
 
     /// The cursors every later frame draws, replacing the last set.
@@ -554,27 +560,74 @@ impl Renderer {
         self.markers.extend_from_slice(markers);
     }
 
-    /// Draws `frame` into `output`. Only records commands; the caller
-    /// submits.
+    /// Encodes and draws each pane of `scene` into its rect of `view`. The
+    /// first pane clears all of `view`.
+    ///
+    /// The uniforms and instance buffers are shared, and a `write_buffer`
+    /// lands at the next submit, so each pane is submitted before the next
+    /// one writes them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_panes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        list: &mut DrawList,
+        scene: &Scene,
+        panes: &[Pane<'_>],
+        holo: &HoloParams,
+    ) {
+        for (slot, pane) in panes.iter().enumerate() {
+            let [_, _, w, h] = pane.rect;
+            list.encode(scene, pane.camera, [w, h]);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pane"),
+            });
+            let frame = Frame {
+                list,
+                camera: pane.camera,
+                holo,
+                style: pane.style,
+            };
+            let output = Output {
+                view,
+                rect: pane.rect,
+            };
+            self.render(device, queue, &mut encoder, output, slot, frame);
+            queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Draws `frame` into `output`'s rect, with the targets kept for pane
+    /// `slot`. Pane 0 clears the whole view first. Only records commands;
+    /// the caller submits.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output: Output<'_>,
+        slot: usize,
         frame: Frame<'_>,
     ) {
         let list = frame.list;
-        let size = [output.size[0].max(1), output.size[1].max(1)];
-        if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            self.targets = Some(self.make_targets(device, size));
+        let style = frame.style;
+        let [x, y, w, h] = output.rect;
+        let size = [w.max(1), h.max(1)];
+        if self.targets.len() <= slot {
+            let fresh: Vec<Targets> = (self.targets.len()..=slot)
+                .map(|_| self.make_targets(device, size))
+                .collect();
+            self.targets.extend(fresh);
+        } else if self.targets[slot].size != size {
+            self.targets[slot] = self.make_targets(device, size);
         }
-        queue.write_buffer(&self.globals, 0, &globals(frame, size, self.style));
+        queue.write_buffer(&self.globals, 0, &globals(frame, size));
 
-        // One upload: each profile's instances, then the lines.
+        // One upload: each profile's instances, the lines, then the edges.
         self.staging.clear();
-        let mut ranges = Vec::with_capacity(5);
-        for batch in list.solids.iter().chain([&list.lines]) {
+        let mut ranges = Vec::with_capacity(6);
+        for batch in list.solids.iter().chain([&list.lines, &list.edges]) {
             let start = self.staging.len() as u32;
             self.staging.extend_from_slice(batch);
             ranges.push(start..self.staging.len() as u32);
@@ -626,7 +679,7 @@ impl Renderer {
             queue.write_buffer(&self.marker_buffer, 0, bytemuck::cast_slice(&markers));
         }
 
-        let t = self.targets.as_ref().expect("made above");
+        let t = &self.targets[slot];
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -652,13 +705,14 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_pipeline(&self.floor);
             pass.draw(0..6, 0..1);
-            if list.bounds.is_some() && self.style == Style::Hologram {
+            if list.bounds.is_some() && style == Style::Hologram {
                 pass.set_pipeline(&self.cone);
                 pass.draw(0..CONE_VERTICES, 0..1);
             }
-            match self.style {
+            match style {
                 Style::Hologram => {
                     // Light adds, so batch order is free: each batch whole.
+                    // Edges are a flat-style aid and are left out.
                     let runs = (0..4)
                         .map(Batch::Solid)
                         .chain([Batch::Line])
@@ -674,6 +728,7 @@ impl Renderer {
                         let base = match run.batch {
                             Batch::Solid(i) => ranges[i].start,
                             Batch::Line => ranges[4].start,
+                            Batch::Edge => ranges[5].start,
                             Batch::Glyph => 0,
                         };
                         let range = run.range.start + base..run.range.end + base;
@@ -712,7 +767,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-        let bloom = if self.style == Style::Hologram {
+        let bloom = if style == Style::Hologram {
             &t.bloom[..]
         } else {
             &[]
@@ -734,14 +789,24 @@ impl Renderer {
                 post_pass(encoder, "bloom up", &level.view, load, &self.up, up);
             }
         }
-        post_pass(
-            encoder,
-            "composite",
-            output.view,
-            clear,
-            &self.composite,
-            &t.composite,
-        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if slot == 0 { clear } else { wgpu::LoadOp::Load },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_viewport(x as f32, y as f32, size[0] as f32, size[1] as f32, 0.0, 1.0);
+        pass.set_scissor_rect(x, y, size[0], size[1]);
+        pass.set_pipeline(&self.composite);
+        pass.set_bind_group(0, &t.composite, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// One batch's instances in `range`, offset into the shared buffers.
@@ -772,8 +837,8 @@ impl Renderer {
                 pass.set_pipeline(face);
                 &self.meshes[i]
             }
-            // Lines use the rect mesh.
-            Batch::Line => {
+            // Lines and edges use the rect mesh.
+            Batch::Line | Batch::Edge => {
                 pass.set_pipeline(line);
                 &self.meshes[0]
             }
@@ -890,14 +955,31 @@ fn marker_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
 
 /// `Globals` in common.wgsl.
 ///
-/// The grid is a square centred on the lattice point below the eye, rounded
-/// to 10 cells so major lines stay put, and sized to the view distance. The
-/// projector sits on the ground under the page's bounds, wide enough to hold
-/// them, and its cone rises a little past the tallest thing on it.
-fn globals(frame: Frame<'_>, size: [u32; 2], style: Style) -> Vec<u8> {
+/// The grid is a square centred on the lattice point nearest the eye in its
+/// plane, rounded to 10 cells so major lines stay put, and sized to the view
+/// distance. It lies on the ground, except that an orthographic flat view
+/// lies it square to its view. The projector sits on the ground
+/// under the page's bounds, wide enough to hold them, and its cone rises a
+/// little past the tallest thing on it.
+fn globals(frame: Frame<'_>, size: [u32; 2]) -> Vec<u8> {
     let camera = frame.camera;
+    let style = frame.style;
     let eye = camera.eye();
-    let centre = (eye / 10.0).floor() * 10.0 * DVec3::new(1.0, 1.0, 0.0);
+    let forward = camera.basis().forward;
+    // The hologram's grid lies a hair below the ground, so shapes on it draw
+    // over it. An orthographic flat view's grid lies square to the view far
+    // behind everything: depth does not change how it looks there, and the
+    // floor writes depth, so nearer it would hide shapes behind it.
+    let (normal, offset) = match (style, camera.projection) {
+        (Style::Flat, Projection::Orthographic) => {
+            let normal = forward.abs().max_position();
+            let back = forward[normal].signum() * (camera.distance + ORTHO_REACH / 2.0);
+            (normal, eye[normal] + back)
+        }
+        _ => (2, -0.01),
+    };
+    let mut centre = (eye / 10.0).floor() * 10.0;
+    centre[normal] = offset;
     let half = (camera.distance * 6.0).clamp(60.0, 5000.0) as f32;
     let (stage, radius, height) = match frame.list.bounds {
         Some((lo, hi)) => {
@@ -919,7 +1001,12 @@ fn globals(frame: Frame<'_>, size: [u32; 2], style: Style) -> Vec<u8> {
     let stage = Vec4::from(((stage - eye).as_vec3(), radius as f32));
     out.extend_from_slice(bytemuck::cast_slice(&stage.to_array()));
     let flat = f32::from(u8::from(style == Style::Flat));
-    out.extend_from_slice(bytemuck::cast_slice(&[height as f32, 0.0, flat, 0.0]));
+    out.extend_from_slice(bytemuck::cast_slice(&[
+        height as f32,
+        0.0,
+        flat,
+        normal as f32,
+    ]));
     out.extend_from_slice(bytemuck::bytes_of(frame.holo));
     debug_assert_eq!(out.len(), GLOBALS_BYTES);
     out

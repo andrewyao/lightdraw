@@ -35,7 +35,7 @@ pub use camera::{Camera, Projection, View};
 pub use encode::DrawList;
 pub use face::Rect;
 pub use holo::HoloParams;
-pub use render::{Frame, Marker, Output, Renderer, Style};
+pub use render::{Frame, Marker, Output, Pane, Renderer, Style};
 pub use scene::Scene;
 
 /// A configured device and surface, ready to draw a frame.
@@ -173,43 +173,43 @@ impl Gpu {
         self.renderer().set_markers(markers);
     }
 
-    /// The style every later `draw` uses.
-    pub fn set_style(&mut self, style: Style) {
-        self.renderer().set_style(style);
-    }
-
     fn renderer(&mut self) -> &mut Renderer {
         self.renderer
             .get_or_insert_with(|| Renderer::new(&self.device, self.config.format))
     }
 
-    /// Draws what `camera` sees of `scene` and presents it. `holo` tunes the
-    /// hologram style.
-    pub fn draw(&mut self, scene: &Scene, camera: &Camera, holo: &HoloParams) {
+    /// Draws each pane of `scene` into its rect and presents once. `holo`
+    /// tunes the hologram style. A pane not wholly on the surface is
+    /// skipped: its viewport would fail validation.
+    pub fn draw(&mut self, scene: &Scene, panes: &[Pane<'_>], holo: &HoloParams) {
+        let (w, h) = (self.config.width, self.config.height);
+        let panes: Vec<Pane<'_>> = panes
+            .iter()
+            .filter(|p| {
+                let [x, y, pw, ph] = p.rect;
+                pw > 0 && ph > 0 && x.saturating_add(pw) <= w && y.saturating_add(ph) <= h
+            })
+            .copied()
+            .collect();
+        // Only a drawn pane clears the frame, so with none there is nothing
+        // worth presenting.
+        if panes.is_empty() {
+            return;
+        }
         let Some(frame) = self.acquire() else { return };
         let view = frame.texture.create_view(&Default::default());
-        let size = [self.config.width, self.config.height];
-        self.list.encode(scene, camera, size);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame"),
-            });
         let renderer = self
             .renderer
             .get_or_insert_with(|| Renderer::new(&self.device, self.config.format));
-        renderer.render(
+        renderer.draw_panes(
             &self.device,
             &self.queue,
-            &mut encoder,
-            Output { view: &view, size },
-            Frame {
-                list: &self.list,
-                camera,
-                holo,
-            },
+            &view,
+            &mut self.list,
+            scene,
+            &panes,
+            holo,
         );
-        self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
     }
 }

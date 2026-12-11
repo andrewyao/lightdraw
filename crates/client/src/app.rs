@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use client::camera::{Layout, view_label};
 use client::components;
+use client::elevation::Lift;
 use client::interaction::{Button, Event, Key, Mode, Tool};
 use client::look::{self, FIELDS};
 use client::style::{self, Edit, INK, MAX_STROKE_PX, PAPER, Swatch};
@@ -44,7 +46,7 @@ fn client(e: &web_sys::MouseEvent) -> [f64; 2] {
 fn typing_into(e: &KeyboardEvent) -> bool {
     e.target()
         .and_then(|t| t.dyn_into::<Element>().ok())
-        .is_some_and(|el| matches!(el.tag_name().as_str(), "TEXTAREA" | "INPUT"))
+        .is_some_and(|el| matches!(el.tag_name().as_str(), "TEXTAREA" | "INPUT" | "SELECT"))
 }
 
 /// A prevented pointerdown moves no focus, so the focused element (an open
@@ -61,18 +63,31 @@ fn blur_focus() {
     }
 }
 
-const TOOLS: [(Tool, &str, &str); 10] = [
+type ToolKey = (Tool, &'static str, &'static str);
+
+const EDIT_TOOLS: [ToolKey; 2] = [
     (Tool::Select, "Select", "V"),
+    (Tool::PushPull, "Push/Pull", "U"),
+];
+const SHAPE_TOOLS: [ToolKey; 4] = [
     (Tool::Draw(Profile::Rect), "Rectangle", "R"),
     (Tool::Draw(Profile::Diamond), "Diamond", "D"),
     (Tool::Draw(Profile::Ellipse), "Ellipse", "O"),
     (Tool::Draw(Profile::Hexagon), "Hexagon", "H"),
+];
+const CONNECT_TOOLS: [ToolKey; 2] = [
     (Tool::Connect(Tip::Arrow), "Arrow", "A"),
     (Tool::Connect(Tip::None), "Line", "L"),
-    (Tool::Text, "Text", "T"),
-    (Tool::Note, "Note", "N"),
-    (Tool::PushPull, "Push/Pull", "U"),
 ];
+const TEXT_TOOLS: [ToolKey; 2] = [(Tool::Text, "Text", "T"), (Tool::Note, "Note", "N")];
+
+fn tools() -> impl Iterator<Item = &'static ToolKey> {
+    EDIT_TOOLS
+        .iter()
+        .chain(&SHAPE_TOOLS)
+        .chain(&CONNECT_TOOLS)
+        .chain(&TEXT_TOOLS)
+}
 
 fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
     if typing_into(&e) {
@@ -87,9 +102,6 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
         "Escape" => Some(Key::Escape),
         "Delete" | "Backspace" => Some(Key::Delete),
         "e" | "E" if !cmd && !e.alt_key() => Some(Key::Delete),
-        "1" => Some(Key::View(View::Front)),
-        "2" => Some(Key::View(View::Side)),
-        "3" => Some(Key::View(View::Top)),
         _ => None,
     };
     if let Some(k) = ev {
@@ -100,7 +112,20 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
     if cmd || e.alt_key() {
         return;
     }
-    if let Some((t, ..)) = TOOLS.iter().find(|(_, _, k)| k.eq_ignore_ascii_case(&key)) {
+    let view = match key.as_str() {
+        "1" => Some(View::Front),
+        "2" => Some(View::Right),
+        "3" => Some(View::Top),
+        "4" => Some(View::Back),
+        "5" => Some(View::Left),
+        _ => None,
+    };
+    if let Some(v) = view {
+        e.prevent_default();
+        act(sv, |ed| ed.view_key(v));
+        return;
+    }
+    if let Some((t, ..)) = tools().find(|(_, _, k)| k.eq_ignore_ascii_case(&key)) {
         act(sv, |ed| ed.set_tool(*t));
         return;
     }
@@ -109,8 +134,11 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
             e.prevent_default();
             sv.with_value(|sh| sh.borrow_mut().space = true);
         }
+        "]" => act(sv, |ed| ed.lift(Lift::By(1))),
+        "[" => act(sv, |ed| ed.lift(Lift::By(-1))),
         "f" | "F" => act(sv, |ed| ed.toggle_floors()),
-        "m" | "M" => act(sv, |ed| ed.set_dimension(ed.dimension.other())),
+        "m" | "M" => act(sv, |ed| ed.toggle_flat()),
+        "q" | "Q" => act(sv, |ed| ed.toggle_quad()),
         "PageUp" => {
             e.prevent_default();
             act(sv, |ed| ed.step_floor(true));
@@ -240,7 +268,7 @@ pub fn App() -> impl IntoView {
                     e.prevent_default();
                     let scale = if e.delta_mode() == 1 { 16.0 } else { 1.0 };
                     act(sv, |ed| {
-                        let px = [client(&e)[0] * ed.dpr, client(&e)[1] * ed.dpr];
+                        let px = ed.wheel_at(client(&e));
                         ed.dispatch(Event::Wheel { px, delta: e.delta_y() * scale });
                     });
                 }
@@ -291,7 +319,7 @@ pub fn App() -> impl IntoView {
             <Show when=move || ui.lab.get()>
                 <LookLab ui/>
             </Show>
-            <Show when=move || ui.style.get().is_some()>
+            <Show when=move || ui.style.get().is_some() || ui.elevation.get().is_some()>
                 <StylePanel sv ui/>
             </Show>
         </main>
@@ -303,74 +331,149 @@ fn Toolbar(sv: Sv, ui: Ui) -> impl IntoView {
     let key = move |k: Key| move |_| act(sv, |ed| ed.dispatch(Event::Key(k)));
     view! {
         <nav class="toolbar">
-            <button
-                class="dimension"
-                data-testid="dimension"
-                title="Switch between 2D and 3D (M)"
-                on:click=move |_| act(sv, |ed| ed.set_dimension(ed.dimension.other()))
-            >
-                {move || ui.dimension.get().label()}
-                <kbd>"M"</kbd>
-            </button>
-            <span class="sep"></span>
-            {TOOLS
-                .iter()
-                .map(|&(t, label, k)| {
-                    view! {
+            <div class="group" data-testid="group-view">
+                <span class="caption">"View"</span>
+                <div class="row">
+                    <div class="segmented" data-testid="layout">
                         <button
-                            class:on=move || ui.tool.get() == t
-                            style:display=move || {
-                                (!available(t, ui.dimension.get())).then_some("none")
-                            }
-                            title=format!("{label} ({k})")
-                            on:click=move |_| act(sv, |ed| ed.set_tool(t))
+                            class:on=move || ui.layout.get() == Layout::Orbit
+                            data-testid="layout-3d"
+                            title="One 3D view (M switches with 2D)"
+                            on:click=move |_| act(sv, |ed| ed.set_layout(Layout::Orbit))
                         >
-                            {label}
-                            <kbd>{k}</kbd>
+                            "3D"
                         </button>
-                    }
-                })
-                .collect_view()}
-            <span class="sep"></span>
-            <button title="Eraser (E, Del)" on:click=key(Key::Delete)>
-                "Eraser"
-                <kbd>"E"</kbd>
-            </button>
-            <button title="Undo (Cmd/Ctrl+Z)" on:click=key(Key::Undo)>
-                "Undo"
-                <kbd>"⌘Z"</kbd>
-            </button>
-            <button title="Redo (Shift+Cmd/Ctrl+Z)" on:click=key(Key::Redo)>
-                "Redo"
-                <kbd>"⇧⌘Z"</kbd>
-            </button>
-            <span class="sep"></span>
-            <button
-                class:on=move || ui.floor.get().is_some()
-                title="Prototype B: stacked floors (F, PageUp/PageDown)"
-                on:click=move |_| act(sv, |ed| ed.toggle_floors())
-            >
-                {move || match ui.floor.get() {
-                    Some(l) => format!("Floors: {l}"),
-                    None => "Floors".into(),
-                }}
-            </button>
-            <button
-                class:on=move || ui.library.get()
-                title="Components (K)"
-                on:click=move |_| ui.library.update(|v| *v = !*v)
-            >
-                "Library"
-            </button>
-            <button
-                class:on=move || ui.lab.get()
-                title="Look lab (G)"
-                on:click=move |_| ui.lab.update(|v| *v = !*v)
-            >
-                "Look lab"
-            </button>
+                        <button
+                            class:on=move || matches!(ui.layout.get(), Layout::Flat(_))
+                            data-testid="layout-2d"
+                            title="One flat view (M switches with 3D; 1-5 pick the view)"
+                            on:click=move |_| act(sv, |ed| ed.set_layout(Layout::Flat(ui.flat.get_untracked())))
+                        >
+                            "2D"
+                            <kbd>"M"</kbd>
+                        </button>
+                        <select
+                            data-testid="flat-view"
+                            title="The 2D view (1 Front, 2 Right, 3 Top, 4 Back, 5 Left)"
+                            prop:value=move || view_label(ui.flat.get())
+                            on:change=move |e| {
+                                let label = event_target_value(&e);
+                                if let Some(v) = View::ALL.into_iter().find(|v| view_label(*v) == label) {
+                                    act(sv, |ed| ed.set_layout(Layout::Flat(v)));
+                                }
+                                commit(sv, &e, None);
+                            }
+                        >
+                            {View::ALL
+                                .into_iter()
+                                .map(|v| view! { <option value=view_label(v)>{view_label(v)}</option> })
+                                .collect_view()}
+                        </select>
+                        <button
+                            class:on=move || ui.layout.get() == Layout::Quad
+                            data-testid="layout-quad"
+                            title="Top, 3D, Front, and Right together (Q)"
+                            on:click=move |_| act(sv, |ed| ed.set_layout(Layout::Quad))
+                        >
+                            "Quad"
+                            <kbd>"Q"</kbd>
+                        </button>
+                    </div>
+                    <button
+                        class:on=move || ui.floor.get().is_some()
+                        title="Prototype B: stacked floors (F, PageUp/PageDown)"
+                        on:click=move |_| act(sv, |ed| ed.toggle_floors())
+                    >
+                        {move || match ui.floor.get() {
+                            Some(l) => format!("Floors: {l}"),
+                            None => "Floors".into(),
+                        }}
+                    </button>
+                </div>
+            </div>
+            <div class="group" data-testid="group-edit">
+                <span class="caption">"Edit"</span>
+                <div class="row">
+                    <ToolButtons sv ui tools=&EDIT_TOOLS/>
+                    <button title="Eraser (E, Del)" on:click=key(Key::Delete)>
+                        "Eraser"
+                        <kbd>"E"</kbd>
+                    </button>
+                </div>
+            </div>
+            <div class="group" data-testid="group-shapes">
+                <span class="caption">"Shapes"</span>
+                <div class="row">
+                    <ToolButtons sv ui tools=&SHAPE_TOOLS/>
+                </div>
+            </div>
+            <div class="group" data-testid="group-connect">
+                <span class="caption">"Connect"</span>
+                <div class="row">
+                    <ToolButtons sv ui tools=&CONNECT_TOOLS/>
+                </div>
+            </div>
+            <div class="group" data-testid="group-text">
+                <span class="caption">"Text"</span>
+                <div class="row">
+                    <ToolButtons sv ui tools=&TEXT_TOOLS/>
+                </div>
+            </div>
+            <div class="group" data-testid="group-history">
+                <span class="caption">"History"</span>
+                <div class="row">
+                    <button title="Undo (Cmd/Ctrl+Z)" on:click=key(Key::Undo)>
+                        "Undo"
+                        <kbd>"⌘Z"</kbd>
+                    </button>
+                    <button title="Redo (Shift+Cmd/Ctrl+Z)" on:click=key(Key::Redo)>
+                        "Redo"
+                        <kbd>"⇧⌘Z"</kbd>
+                    </button>
+                </div>
+            </div>
+            <div class="group" data-testid="group-panels">
+                <span class="caption">"Panels"</span>
+                <div class="row">
+                    <button
+                        class:on=move || ui.library.get()
+                        title="Components (K)"
+                        on:click=move |_| ui.library.update(|v| *v = !*v)
+                    >
+                        "Library"
+                    </button>
+                    <button
+                        class:on=move || ui.lab.get()
+                        title="Look lab (G)"
+                        on:click=move |_| ui.lab.update(|v| *v = !*v)
+                    >
+                        "Look lab"
+                    </button>
+                </div>
+            </div>
         </nav>
     }
+}
+
+/// One button per tool, hidden when the layout has no pane it works in.
+#[component]
+fn ToolButtons(sv: Sv, ui: Ui, tools: &'static [ToolKey]) -> impl IntoView {
+    tools
+        .iter()
+        .map(|&(t, label, k)| {
+            view! {
+                <button
+                    class:on=move || ui.tool.get() == t
+                    style:display=move || (!available(t, ui.layout.get())).then_some("none")
+                    title=format!("{label} ({k})")
+                    on:click=move |_| act(sv, |ed| ed.set_tool(t))
+                >
+                    {label}
+                    <kbd>{k}</kbd>
+                </button>
+            }
+        })
+        .collect_view()
 }
 
 #[component]
@@ -555,6 +658,26 @@ fn StylePanel(sv: Sv, ui: Ui) -> impl IntoView {
     let number = move |e: &leptos::ev::Event| event_target_value(e).parse::<u8>().ok();
     view! {
         <section class="panel style" data-testid="style">
+            <label class="slider">
+                <span title="Height above the ground, in cells. [ and ] nudge it.">
+                    "Elevation"
+                </span>
+                <input
+                    type="number"
+                    data-testid="elevation"
+                    min="0"
+                    step="1"
+                    prop:value=move || ui.elevation.get().unwrap_or_default().to_string()
+                    on:change=move |e| {
+                        if let Ok(h) = event_target_value(&e).trim().parse::<i32>() {
+                            act(sv, |ed| ed.lift(Lift::To(h)));
+                        }
+                        commit(sv, &e, None);
+                    }
+                />
+                <output>"cells"</output>
+            </label>
+            <Show when=move || ui.style.get().is_some()>
             <h3>"Style"</h3>
             <Swatches sv label="Text" palette=INK current=move || now().text edit=Edit::Text/>
             <Swatches sv label="Border" palette=INK current=move || now().stroke edit=Edit::Stroke/>
@@ -587,6 +710,7 @@ fn StylePanel(sv: Sv, ui: Ui) -> impl IntoView {
                     {move || format!("{:.0}%", f64::from(now().fill_alpha) / 2.55)}
                 </output>
             </label>
+            </Show>
         </section>
     }
 }

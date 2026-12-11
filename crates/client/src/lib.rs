@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod components;
+pub mod elevation;
 pub mod floors;
 pub mod history;
 pub mod interaction;

@@ -231,7 +231,7 @@ fn a_marker_draws_a_glowing_point_in_its_own_colour() {
     list.encode(&scene, &camera, SIZE);
     let mut shoot = |markers: &[engine::Marker]| {
         off.set_markers(markers);
-        off.draw(&list, &camera, &still());
+        off.draw(&list, &camera, engine::Style::Hologram, &still());
         Shot {
             px: off.read(),
             camera,
@@ -352,8 +352,7 @@ fn flat_shot(b: &Builder, distance: f64) -> Shot {
     let mut off = engine::Offscreen::new(SIZE).unwrap();
     let mut list = engine::DrawList::default();
     list.encode(&scene, &camera, SIZE);
-    off.set_style(engine::Style::Flat);
-    off.draw(&list, &camera, &HoloParams::default());
+    off.draw(&list, &camera, engine::Style::Flat, &HoloParams::default());
     Shot {
         px: off.read(),
         camera,
@@ -480,5 +479,149 @@ fn a_styled_shape_paints_its_fill_border_and_text_over_what_is_below() {
     assert!(
         red > 40,
         "the label draws in its red text colour: {red} pixels"
+    );
+}
+
+#[test]
+fn two_panes_each_draw_their_own_view_into_their_half() {
+    let mut b = Builder::new();
+    let page = b.page();
+    b.shape(
+        page,
+        Profile::Rect,
+        Axis::Z,
+        [-1, -1, 0],
+        [2, 2, 2],
+        [255, 0, 0, 255],
+    );
+    b.shape(
+        page,
+        Profile::Rect,
+        Axis::Z,
+        [19, -1, 0],
+        [2, 2, 2],
+        [0, 255, 0, 255],
+    );
+    let scene = engine::Scene::build(b.doc(), page);
+    let flat = |target, view| {
+        let mut c = Camera {
+            target,
+            distance: 10.0,
+            projection: Projection::Orthographic,
+            ..Camera::default()
+        };
+        c.snap(view);
+        c
+    };
+    let top = flat(DVec3::new(0.0, 0.0, 0.0), engine::View::Top);
+    let front = flat(DVec3::new(20.0, 0.0, 1.0), engine::View::Front);
+    let half = [SIZE[0] / 2, SIZE[1]];
+    let panes = [
+        engine::Pane {
+            rect: [0, 0, half[0], half[1]],
+            camera: &top,
+            style: engine::Style::Flat,
+        },
+        engine::Pane {
+            rect: [half[0], 0, half[0], half[1]],
+            camera: &front,
+            style: engine::Style::Flat,
+        },
+    ];
+    let mut off = engine::Offscreen::new(SIZE).unwrap();
+    off.draw_panes(&mut engine::DrawList::default(), &scene, &panes, &still());
+    let px = off.read();
+    let rgb = |pane: &engine::Pane<'_>, p: DVec3| {
+        let [x, y] = pane.camera.project(p, half).unwrap();
+        let i = (y as usize * SIZE[0] as usize + pane.rect[0] as usize + x as usize) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let [r, g, _] = rgb(&panes[0], DVec3::new(0.0, 0.0, 2.0));
+    assert!(
+        r > 200 && g < 60,
+        "the left half looks down on the red box: {r} {g}"
+    );
+    let [r, g, _] = rgb(&panes[1], DVec3::new(20.0, -1.0, 1.0));
+    assert!(
+        g > 200 && r < 60,
+        "the right half faces the green box: {r} {g}"
+    );
+}
+
+#[test]
+fn a_flat_front_view_draws_a_ground_tile_as_a_line_in_its_stroke_colour() {
+    let mut b = Builder::new();
+    let page = b.page();
+    b.shape(
+        page,
+        Profile::Rect,
+        Axis::Z,
+        [-3, -3, 2],
+        [6, 6, 0],
+        [255, 40, 40, 255],
+    );
+    let scene = engine::Scene::build(b.doc(), page);
+    let mut camera = Camera {
+        target: DVec3::new(0.0, 0.0, 2.0),
+        distance: 12.0,
+        projection: Projection::Orthographic,
+        ..Camera::default()
+    };
+    camera.snap(engine::View::Front);
+    let mut off = engine::Offscreen::new(SIZE).unwrap();
+    let mut list = engine::DrawList::default();
+    list.encode(&scene, &camera, SIZE);
+    off.draw(&list, &camera, engine::Style::Flat, &HoloParams::default());
+    let shot = Shot {
+        px: off.read(),
+        camera,
+    };
+    for x in [-2.5, 0.0, 2.5] {
+        let [r, g, bl] = shot.rgb(DVec3::new(x, -3.0, 2.0));
+        assert!(
+            r > 200 && g < 90 && bl < 90,
+            "red line at x = {x}: {:?}",
+            [r, g, bl]
+        );
+    }
+    let [r, ..] = shot.rgb(DVec3::new(0.0, -3.0, 2.5));
+    assert!(r < 60, "a line, not a wash: {r}");
+    let [r, ..] = shot.rgb(DVec3::new(4.0, -3.0, 2.0));
+    assert!(r < 60, "it stops at the tile's end: {r}");
+}
+
+#[test]
+fn a_flat_front_view_shows_shapes_behind_the_plane_through_the_origin() {
+    let mut b = Builder::new();
+    let page = b.page();
+    b.shape(
+        page,
+        Profile::Rect,
+        Axis::Y,
+        [-2, 5, 0],
+        [4, 0, 4],
+        [255, 40, 40, 255],
+    );
+    let scene = engine::Scene::build(b.doc(), page);
+    let mut camera = Camera {
+        target: DVec3::new(0.0, 0.0, 2.0),
+        distance: 12.0,
+        projection: Projection::Orthographic,
+        ..Camera::default()
+    };
+    camera.snap(engine::View::Front);
+    let mut off = engine::Offscreen::new(SIZE).unwrap();
+    let mut list = engine::DrawList::default();
+    list.encode(&scene, &camera, SIZE);
+    off.draw(&list, &camera, engine::Style::Flat, &HoloParams::default());
+    let shot = Shot {
+        px: off.read(),
+        camera,
+    };
+    let [r, g, bl] = shot.rgb(DVec3::new(0.0, 5.0, 2.0));
+    assert!(
+        r > 200 && g < 90,
+        "the grid does not hide it: {:?}",
+        [r, g, bl]
     );
 }

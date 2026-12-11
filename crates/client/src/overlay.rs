@@ -1,7 +1,7 @@
 //! Screen-space marks the engine does not draw: selection and hover boxes,
 //! the axis gizmo, drafts, the Shift-drag guide line, remote cursors, and the
 //! active floor. Everything is projected from 3D with `Camera::project` into
-//! one SVG whose units are device pixels.
+//! one SVG per pane whose units are the pane's device pixels.
 //!
 //! The gizmo, resize handle, and connector hit tests live here too, so what
 //! the pointer hits is exactly what was drawn.
@@ -9,20 +9,24 @@
 use std::fmt::Write as _;
 
 use doc::{Axis, CellBox, Doc, Face, NodeId, OccId, Presence, Rgba};
+use engine::pick::Hit;
 use engine::scene::Look;
 use engine::{Camera, Scene};
 use glam::DVec3;
 
-use crate::camera::Dimension;
+use crate::camera::Sight;
 use crate::floors::Floors;
-use crate::interaction::{Corner, Handle, Mode, State, Tool, axis_dir, drawn, sized_box};
+use crate::interaction::{
+    Corner, Handle, Mode, State, Tool, axis_dir, drawn, face_axis, in_plane, sized_box,
+};
 
-/// Everything one overlay frame reads.
+/// Everything one pane's overlay reads.
 #[derive(Debug)]
 pub struct Frame<'a> {
     pub doc: &'a Doc,
     pub scene: &'a Scene,
     pub camera: &'a Camera,
+    /// The pane's size in device pixels.
     pub size: [u32; 2],
     pub dpr: f64,
     pub state: &'a State,
@@ -31,7 +35,7 @@ pub struct Frame<'a> {
     pub hover: Option<NodeId>,
     pub peers: Vec<(u32, &'a Presence)>,
     pub floors: Option<Floors>,
-    pub dimension: Dimension,
+    pub sight: Sight,
 }
 
 pub fn world(doc: &Doc, node: NodeId) -> Option<CellBox> {
@@ -103,30 +107,36 @@ fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 /// Half a resize handle's side, in CSS pixels.
 const HANDLE_PX: f64 = 5.0;
 
-/// The resize handles: in 2D, the top corners of the one selected node, when
-/// its size is its own and it spans at least a cell in x and y. A shape
-/// standing on its side has no footprint to resize.
-pub fn handles(doc: &Doc, selection: &[NodeId], dimension: Dimension) -> Vec<Handle> {
-    let ([node], Dimension::Two) = (selection, dimension) else {
+/// The resize handles: in a flat view, the corners of the one selected
+/// node's outline on its side nearest the viewer, when its size is its own
+/// and it spans at least a cell along one of the view plane's axes. A tile
+/// seen edge-on gets them in coincident pairs, so it can be given depth.
+pub fn handles(doc: &Doc, selection: &[NodeId], sight: Sight) -> Vec<Handle> {
+    let ([node], Some(facing)) = (selection, sight.facing()) else {
         return Vec::new();
     };
     let (Some(own), Some(b)) = (sized_box(doc, *node), world(doc, *node)) else {
         return Vec::new();
     };
-    if own.w.0 == 0 || own.h.0 == 0 {
+    let [u, v] = in_plane(facing);
+    let size = [own.w.0, own.h.0, own.d.0];
+    if size[u] == 0 && size[v] == 0 {
         return Vec::new();
     }
     let (lo, hi) = corners(b);
+    let toward = matches!(facing, Face::PosX | Face::PosY | Face::PosZ);
     Corner::ALL
         .into_iter()
-        .map(|corner| Handle {
-            node: *node,
-            corner,
-            at: DVec3::new(
-                if corner.high_x { hi.x } else { lo.x },
-                if corner.high_y { hi.y } else { lo.y },
-                hi.z,
-            ),
+        .map(|corner| {
+            let mut at = if toward { hi } else { lo };
+            at[u] = if corner.high_u { hi[u] } else { lo[u] };
+            at[v] = if corner.high_v { hi[v] } else { lo[v] };
+            Handle {
+                node: *node,
+                corner,
+                facing,
+                at,
+            }
         })
         .collect()
 }
@@ -185,6 +195,70 @@ pub fn gizmo_at(
         .filter(|(d, _)| *d <= tol)
         .min_by(|x, y| x.0.total_cmp(&y.0))
         .map(|(_, ax)| (ax, c))
+}
+
+/// In a flat view whose viewer-facing face is `facing`, the solid seen
+/// edge-on (zero thick along a screen axis) whose line passes within `tol`
+/// device pixels of `px`, as a hit on its side toward the viewer. A ray
+/// almost never meets a zero-thickness slab exactly, so `pick` misses it.
+pub fn edge_at(
+    scene: &Scene,
+    cam: &Camera,
+    size: [u32; 2],
+    px: [f64; 2],
+    tol: f64,
+    facing: Face,
+) -> Option<Hit> {
+    let k = face_axis(facing);
+    let toward = matches!(facing, Face::PosX | Face::PosY | Face::PosZ);
+    let mut best: Option<(f64, f64, &engine::scene::Entry)> = None;
+    for e in scene.entries() {
+        if !matches!(e.look, Look::Solid { .. }) {
+            continue;
+        }
+        let span = e.max - e.min;
+        if !(0..3).any(|i| i != k && span[i] == 0.0) {
+            continue;
+        }
+        let Some(pts) = box_points(e.min, e.max)
+            .into_iter()
+            .map(|p| cam.project(p, size))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let (lo, hi) = pts.iter().fold(
+            ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+            |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            },
+        );
+        let gap = |i: usize| (lo[i] - px[i]).max(px[i] - hi[i]).max(0.0);
+        let d = gap(0).max(gap(1));
+        let near = if toward { e.max[k] } else { -e.min[k] };
+        if d <= tol && best.is_none_or(|(bd, bn, _)| (d, -near) < (bd, -bn)) {
+            best = Some((d, near, e));
+        }
+    }
+    let (_, _, e) = best?;
+    let ray = cam.ray(px, size);
+    let mut normal = DVec3::ZERO;
+    normal[k] = if toward { 1.0 } else { -1.0 };
+    let plane = if toward { e.max[k] } else { e.min[k] };
+    let t = (plane - ray.origin[k]) / ray.dir[k];
+    let mut point = ray.at(t);
+    for i in 0..3 {
+        point[i] = point[i].clamp(e.min[i], e.max[i]);
+    }
+    Some(Hit {
+        id: e.id.clone(),
+        normal,
+        point,
+        t,
+    })
 }
 
 /// The connector whose path passes within `tol` device pixels of `px`.
@@ -422,7 +496,10 @@ pub fn svg(f: &Frame) -> String {
                 ),
             );
         }
-        Mode::Dragging { normal: true, .. } => {
+        Mode::Dragging {
+            out_of: Some(Face::PosZ | Face::NegZ),
+            ..
+        } => {
             if let Some((c, _)) = gizmo(f.doc, &f.state.selection) {
                 let lo = f
                     .state
@@ -491,7 +568,7 @@ pub fn svg(f: &Frame) -> String {
         f.tool == Tool::Select && matches!(f.state.mode, Mode::Idle | Mode::Resizing { .. });
     if handles_on {
         let r = HANDLE_PX * w;
-        for h in handles(f.doc, &f.state.selection, f.dimension) {
+        for h in handles(f.doc, &f.state.selection, f.sight) {
             if let Some([x, y]) = s.p(h.at) {
                 let _ = write!(
                     s.out,
@@ -524,6 +601,8 @@ pub fn svg(f: &Frame) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::Cameras;
+    use engine::View;
     use engine::demo::Builder;
 
     #[test]
@@ -565,8 +644,7 @@ mod tests {
             [2, 2, 2],
             [0; 4],
         );
-        let mut cam = Camera::default();
-        crate::camera::settle(&mut cam, crate::camera::Dimension::Two);
+        let cam = Cameras::new(Camera::default()).camera(Sight::Flat(View::Top));
         let size = [800, 600];
         let (c, len) = gizmo(b.doc(), &[n]).expect("selection has a box");
         let axes: Vec<Axis> = arrows(c, len, &cam, size).map(|a| a.0).collect();
@@ -574,29 +652,94 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_standing_on_its_side_gets_no_corner_handles() {
+    fn a_tile_seen_end_on_as_a_point_gets_no_corner_handles() {
         let mut b = Builder::new();
         let page = b.page();
-        let side = b.shape(
+        let post = b.shape(
             page,
             doc::Profile::Ellipse,
-            Axis::X,
+            Axis::Z,
             [0, 0, 0],
-            [0, 3, 2],
+            [0, 0, 2],
             [0; 4],
         );
-        assert!(handles(b.doc(), &[side], Dimension::Two).is_empty());
+        assert!(handles(b.doc(), &[post], Sight::Flat(View::Top)).is_empty());
     }
 
     #[test]
-    fn only_a_single_selection_in_2d_gets_corner_handles_at_its_top() {
+    fn a_front_view_gives_an_edge_on_ground_tile_corner_handles() {
+        let mut b = Builder::new();
+        let page = b.page();
+        let n = b.shape(
+            page,
+            doc::Profile::Rect,
+            Axis::Z,
+            [1, 2, 0],
+            [3, 4, 0],
+            [0; 4],
+        );
+        let hs = handles(b.doc(), &[n], Sight::Flat(View::Front));
+        let at: Vec<[f64; 3]> = hs.iter().map(|h| h.at.to_array()).collect();
+        assert_eq!(
+            at,
+            [
+                [1.0, 2.0, 0.0],
+                [4.0, 2.0, 0.0],
+                [4.0, 2.0, 0.0],
+                [1.0, 2.0, 0.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_press_near_an_edge_on_tiles_line_hits_its_side_toward_the_viewer() {
+        let mut b = Builder::new();
+        let page = b.page();
+        let n = b.shape(
+            page,
+            doc::Profile::Rect,
+            Axis::Z,
+            [-2, 1, 3],
+            [4, 4, 0],
+            [0; 4],
+        );
+        let scene = Scene::build(b.doc(), page);
+        let sight = Sight::Flat(View::Front);
+        let mut cams = Cameras::new(Camera::default());
+        cams.flat.target = DVec3::new(0.0, 0.0, 3.0);
+        let cam = cams.camera(sight);
+        let size = [800, 600];
+        let on = cam.project(DVec3::new(0.5, 1.0, 3.0), size).unwrap();
+        let ray = cam.ray([on[0], on[1] + 3.0], size);
+        assert_eq!(
+            engine::pick::pick(&scene, &ray),
+            None,
+            "the ray pick misses"
+        );
+        let hit = edge_at(&scene, &cam, size, [on[0], on[1] + 3.0], 6.0, Face::NegY)
+            .expect("within six pixels of the line");
+        assert_eq!(hit.id.node, n);
+        assert_eq!(hit.face(), Some(Face::NegY));
+        assert!((hit.point.y - 1.0).abs() < 1e-9 && (hit.point.z - 3.0).abs() < 1e-9);
+        assert!(
+            (hit.point.x - 0.5).abs() < 0.1,
+            "under the pointer: {}",
+            hit.point
+        );
+        let far = [on[0], on[1] + 30.0];
+        assert_eq!(edge_at(&scene, &cam, size, far, 6.0, Face::NegY), None);
+    }
+
+    #[test]
+    fn only_a_single_selection_in_a_top_view_gets_corner_handles_at_its_top() {
         let mut b = Builder::new();
         let page = b.page();
         let mut shape = |at| b.shape(page, doc::Profile::Rect, Axis::Z, at, [3, 2, 1], [0; 4]);
         let (n, m) = (shape([1, 1, 0]), shape([9, 9, 0]));
-        assert!(handles(b.doc(), &[n], Dimension::Three).is_empty());
-        assert!(handles(b.doc(), &[n, m], Dimension::Two).is_empty());
-        let hs = handles(b.doc(), &[n], Dimension::Two);
+        let top = Sight::Flat(View::Top);
+        assert!(handles(b.doc(), &[n], Sight::Orbit).is_empty());
+        assert!(handles(b.doc(), &[n, m], top).is_empty());
+        let hs = handles(b.doc(), &[n], top);
         let at: Vec<[f64; 3]> = hs.iter().map(|h| h.at.to_array()).collect();
         assert_eq!(
             at,
@@ -608,8 +751,7 @@ mod tests {
             ]
         );
 
-        let mut cam = Camera::default();
-        crate::camera::settle(&mut cam, Dimension::Two);
+        let cam = Cameras::new(Camera::default()).camera(top);
         let size = [800, 600];
         let far = cam.project(hs[2].at, size).unwrap();
         let near = [far[0] + 3.0, far[1] - 2.0];
@@ -618,5 +760,31 @@ mod tests {
             handle_at(&hs, &cam, size, [far[0] + 30.0, far[1]], 6.0),
             None
         );
+    }
+
+    #[test]
+    fn a_front_view_puts_corner_handles_on_the_near_side_in_x_and_z() {
+        let mut b = Builder::new();
+        let page = b.page();
+        let n = b.shape(
+            page,
+            doc::Profile::Rect,
+            Axis::Z,
+            [1, 2, 0],
+            [3, 4, 2],
+            [0; 4],
+        );
+        let hs = handles(b.doc(), &[n], Sight::Flat(View::Front));
+        let at: Vec<[f64; 3]> = hs.iter().map(|h| h.at.to_array()).collect();
+        assert_eq!(
+            at,
+            [
+                [1.0, 2.0, 0.0],
+                [4.0, 2.0, 0.0],
+                [4.0, 2.0, 2.0],
+                [1.0, 2.0, 2.0]
+            ]
+        );
+        assert!(hs.iter().all(|h| h.facing == Face::NegY));
     }
 }

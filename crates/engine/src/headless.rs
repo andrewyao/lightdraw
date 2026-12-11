@@ -10,7 +10,7 @@ use crate::InitError;
 use crate::camera::Camera;
 use crate::encode::DrawList;
 use crate::holo::HoloParams;
-use crate::render::{Frame, Marker, Output, Renderer, Style};
+use crate::render::{Frame, Marker, Output, Pane, Renderer, Style};
 use crate::scene::Scene;
 
 /// A renderer drawing into a texture it can read back.
@@ -45,31 +45,53 @@ impl Offscreen {
         self.renderer.set_markers(markers);
     }
 
-    /// The style every later `draw` uses.
-    pub fn set_style(&mut self, style: Style) {
-        self.renderer.set_style(style);
-    }
-
-    /// Records and submits one frame. Returns without waiting for the GPU.
-    pub fn draw(&mut self, list: &DrawList, camera: &Camera, holo: &HoloParams) {
+    /// Records and submits one frame filling the target. Returns without
+    /// waiting for the GPU.
+    pub fn draw(&mut self, list: &DrawList, camera: &Camera, style: Style, holo: &HoloParams) {
         let mut encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        let size = self.size();
+        let [w, h] = self.size();
         self.renderer.render(
             &self.gpu.device,
             &self.gpu.queue,
             &mut encoder,
             Output {
                 view: &self.view,
-                size,
+                rect: [0, 0, w, h],
             },
-            Frame { list, camera, holo },
+            0,
+            Frame {
+                list,
+                camera,
+                holo,
+                style,
+            },
         );
         self.gpu.queue.submit([encoder.finish()]);
+    }
+
+    /// Encodes and draws each pane into its rect of the target, as
+    /// `Gpu::draw` does.
+    pub fn draw_panes(
+        &mut self,
+        list: &mut DrawList,
+        scene: &Scene,
+        panes: &[Pane<'_>],
+        holo: &HoloParams,
+    ) {
+        self.renderer.draw_panes(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.view,
+            list,
+            scene,
+            panes,
+            holo,
+        );
     }
 
     /// Tightly packed RGBA8, top row first. Waits for every submitted frame.
@@ -114,7 +136,7 @@ pub fn render_rgba(
     let mut off = Offscreen::new(size).map_err(RenderError::Init)?;
     let mut list = DrawList::default();
     list.encode(&scene, camera, off.size());
-    off.draw(&list, camera, holo);
+    off.draw(&list, camera, Style::Hologram, holo);
     Ok(off.read())
 }
 
