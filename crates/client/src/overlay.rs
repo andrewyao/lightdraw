@@ -415,6 +415,20 @@ pub fn svg(f: &Frame) -> String {
     let w = f.dpr;
     let font = format!("font: {}px system-ui, sans-serif", 12.0 * w);
 
+    if let Some(Face::NegX | Face::PosX | Face::NegY | Face::PosY) = f.sight.facing() {
+        let t = f.camera.target;
+        if let Some([_, y]) = s.p(DVec3::new(t.x, t.y, 0.0)) {
+            let _ = write!(
+                s.out,
+                r#"<line class="ground" x1="0" y1="{y:.1}" x2="{}" y2="{y:.1}" style="stroke: rgba(170,235,255,0.75); stroke-width: {}"/><text x="{:.1}" y="{:.1}" style="fill: rgba(170,235,255,0.85); {font}">ground</text>"#,
+                f.size[0],
+                1.5 * w,
+                8.0 * w,
+                y - 5.0 * w,
+            );
+        }
+    }
+
     if let Some(fl) = f.floors {
         let quad = fl.outline(f.camera.target, 12.0);
         s.poly(
@@ -786,5 +800,44 @@ mod tests {
             ]
         );
         assert!(hs.iter().all(|h| h.facing == Face::NegY));
+    }
+
+    fn pane_svg(sight: Sight) -> String {
+        let b = Builder::new();
+        let mut cams = Cameras::new(Camera::default());
+        cams.flat.target = DVec3::new(0.0, 0.0, 3.0);
+        let camera = cams.camera(sight);
+        let size = [800, 600];
+        let state = State::default();
+        let out = svg(&Frame {
+            doc: b.doc(),
+            scene: &Scene::default(),
+            camera: &camera,
+            size,
+            dpr: 1.0,
+            state: &state,
+            tool: Tool::Select,
+            hover: None,
+            peers: Vec::new(),
+            floors: None,
+            sight,
+        });
+        let ground = camera.project(DVec3::new(0.0, 0.0, 0.0), size).unwrap()[1];
+        out.replace(&format!("{ground:.1}"), "GROUND_Y")
+    }
+
+    #[test]
+    fn side_views_draw_a_labelled_ground_line_across_the_pane_and_top_and_3d_do_not() {
+        for v in [View::Front, View::Right, View::Back, View::Left] {
+            let out = pane_svg(Sight::Flat(v));
+            assert!(
+                out.contains(r#"<line class="ground" x1="0" y1="GROUND_Y" x2="800" y2="GROUND_Y""#),
+                "{v:?}: {out}"
+            );
+            assert!(out.contains(">ground</text>"), "{v:?} label");
+        }
+        for sight in [Sight::Flat(View::Top), Sight::Orbit] {
+            assert!(!pane_svg(sight).contains("ground"), "{sight:?}");
+        }
     }
 }
