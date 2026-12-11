@@ -832,6 +832,7 @@ pub fn sync(sh: &Shared) {
     let (ui, status, peers, rev, tool, selected, text, floor, layout, flat, styled, height) = {
         let ed = sh.borrow();
         let status = match (ed.collab.online(), ed.collab.replica()) {
+            _ if ed.collab.outdated() => "a newer version is out: reload the page".to_string(),
             (true, _) => "online".to_string(),
             (false, None) => "connecting".into(),
             (false, Some(_)) => "offline, reconnecting".into(),
@@ -934,6 +935,9 @@ pub fn connect(sh: &Shared) {
 fn lost(sh: &Shared) {
     let wait = sh.borrow_mut().collab.closed();
     sync(sh);
+    if sh.borrow().collab.outdated() {
+        return;
+    }
     let sh = sh.clone();
     set_timeout(move || connect(&sh), Duration::from_millis(u64::from(wait)));
 }

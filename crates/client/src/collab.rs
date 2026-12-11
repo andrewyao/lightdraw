@@ -112,6 +112,9 @@ pub struct Collab {
     welcomed: bool,
     /// Consecutive failed attempts, for backoff.
     attempts: u32,
+    /// The server speaks a newer protocol. Reconnecting cannot help; only
+    /// a reload that fetches the new app can.
+    outdated: bool,
 }
 
 impl Collab {
@@ -122,6 +125,7 @@ impl Collab {
             socket: None,
             welcomed: false,
             attempts: 0,
+            outdated: false,
         }
     }
 
@@ -156,6 +160,18 @@ impl Collab {
     }
 
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Got, WireError> {
+        let got = self.receive_inner(bytes);
+        if let Err(WireError::Version { .. }) = got {
+            self.outdated = true;
+        }
+        got
+    }
+
+    pub fn outdated(&self) -> bool {
+        self.outdated
+    }
+
+    fn receive_inner(&mut self, bytes: &[u8]) -> Result<Got, WireError> {
         if !self.welcomed {
             let resend = match &mut self.replica {
                 None => {

@@ -4,13 +4,18 @@
 //! them. `Replica` and `Authority` take and return `Frame`s, which keeps
 //! postcard, the message set, and the version rule changeable in this file.
 //!
-//! Layout: byte 0 is `VERSION`, the rest is postcard. Decode rejects another
-//! version, trailing bytes, and non-finite floats (via `Point3`). Size limits
+//! Layout: byte 0 is `VERSION`, the rest is postcard. Decode accepts any
+//! version up to `VERSION`: enums are append-only, so older bytes are a
+//! subset of today's. It rejects a newer version, trailing bytes, and
+//! non-finite floats (via `Point3`). Size limits
 //! are `commit` rules, so an oversized batch is a rejection, not a protocol
 //! error that would close the socket and loop on resend.
 //!
 //! WIRE STABILITY: enum variants and struct fields are append-only. Log
-//! records on disk use the same encoding.
+//! records on disk use the same encoding. Appending a variant to any enum
+//! that crosses the wire bumps `VERSION`, so a peer too old to read it is
+//! refused with `WireError::Version` instead of failing mid-stream; the
+//! `pins` test below fails to compile until the bump is made.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +23,8 @@ use crate::doc::Reject;
 use crate::model::{Change, ClientId};
 use crate::replica::{BatchNo, Presence};
 
-pub(crate) const VERSION: u8 = 1;
+/// 2 added `Profile::Triangle` and `Profile::Sphere`.
+pub(crate) const VERSION: u8 = 2;
 
 /// One WebSocket binary message. Opaque to shells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,11 +133,72 @@ pub(crate) fn frame<T: Serialize>(msg: &T) -> Frame {
 
 pub(crate) fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, WireError> {
     let (&version, body) = bytes.split_first().ok_or(WireError::Malformed)?;
-    if version != VERSION {
+    if version == 0 || version > VERSION {
         return Err(WireError::Version { got: version });
     }
     match postcard::take_from_bytes(body) {
         Ok((msg, [])) => Ok(msg),
         _ => Err(WireError::Malformed),
+    }
+}
+
+#[cfg(test)]
+mod pins {
+    //! Exhaustive matches over every enum the wire carries. Adding a variant
+    //! breaks this module's build: bump `VERSION`, then add the variant here
+    //! under the new version.
+
+    use super::*;
+    use crate::model::{Axis, Face, Kind, Profile, Tip};
+
+    fn profile(p: Profile) -> u8 {
+        match p {
+            Profile::Rect | Profile::Ellipse | Profile::Diamond | Profile::Hexagon => 1,
+            Profile::Triangle | Profile::Sphere => 2,
+        }
+    }
+
+    fn kind(k: Kind) -> u8 {
+        match k {
+            Kind::Page
+            | Kind::Scene
+            | Kind::Frame
+            | Kind::Shape
+            | Kind::Text
+            | Kind::Connector
+            | Kind::Component
+            | Kind::Instance => 1,
+        }
+    }
+
+    fn small(t: Tip, a: Axis, f: Face) -> u8 {
+        let t = match t {
+            Tip::None | Tip::Arrow => 1,
+        };
+        let a = match a {
+            Axis::X | Axis::Y | Axis::Z => 1,
+        };
+        let f = match f {
+            Face::NegX | Face::PosX | Face::NegY | Face::PosY | Face::NegZ | Face::PosZ => 1,
+        };
+        t.max(a).max(f)
+    }
+
+    #[test]
+    fn version_covers_every_variant() {
+        assert!(profile(Profile::Sphere) <= VERSION);
+        assert!(kind(Kind::Instance) <= VERSION);
+        assert!(small(Tip::Arrow, Axis::Z, Face::PosZ) <= VERSION);
+    }
+
+    #[test]
+    fn older_bytes_decode_and_newer_are_refused() {
+        let old = [1u8, 0];
+        assert_eq!(decode::<u8>(&old), Ok(0));
+        let newer = [VERSION + 1, 0];
+        assert_eq!(
+            decode::<u8>(&newer),
+            Err(WireError::Version { got: VERSION + 1 })
+        );
     }
 }
