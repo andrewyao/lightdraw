@@ -69,12 +69,13 @@ const EDIT_TOOLS: [ToolKey; 2] = [
     (Tool::Select, "Select", "V"),
     (Tool::PushPull, "Push/Pull", "U"),
 ];
-const SHAPE_TOOLS: [ToolKey; 5] = [
+const SHAPE_TOOLS: [ToolKey; 6] = [
     (Tool::Draw(Profile::Rect), "Rectangle", "R"),
     (Tool::Draw(Profile::Diamond), "Diamond", "D"),
     (Tool::Draw(Profile::Ellipse), "Ellipse", "O"),
     (Tool::Draw(Profile::Hexagon), "Hexagon", "H"),
     (Tool::Draw(Profile::Triangle), "Triangle", "Y"),
+    (Tool::Draw(Profile::Sphere), "Sphere", "S"),
 ];
 const CONNECT_TOOLS: [ToolKey; 2] = [
     (Tool::Connect(Tip::Arrow), "Arrow", "A"),

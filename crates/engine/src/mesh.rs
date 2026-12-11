@@ -33,16 +33,19 @@ pub enum Outline {
     Triangle,
     /// Apex at the middle of the high u edge.
     TriangleU,
+    /// Not an outline: the ellipsoid inscribed in the unit cube.
+    Sphere,
 }
 
 /// Every outline, in mesh and `DrawList::solids` order.
-pub const OUTLINES: [Outline; 6] = [
+pub const OUTLINES: [Outline; 7] = [
     Outline::Rect,
     Outline::Ellipse,
     Outline::Diamond,
     Outline::Hexagon,
     Outline::Triangle,
     Outline::TriangleU,
+    Outline::Sphere,
 ];
 
 pub const MESHES: usize = OUTLINES.len();
@@ -56,6 +59,7 @@ impl Outline {
             Profile::Hexagon => Outline::Hexagon,
             Profile::Triangle if frame_axes(axis)[0] == 2 => Outline::TriangleU,
             Profile::Triangle => Outline::Triangle,
+            Profile::Sphere => Outline::Sphere,
         }
     }
 
@@ -85,6 +89,7 @@ fn outline(p: Outline) -> Vec<[f32; 2]> {
             [-0.5, 1.0],
             [-1.0, 0.0],
         ],
+        Outline::Sphere => unreachable!("built by `sphere`"),
         Outline::Ellipse => (0..ELLIPSE_SEGMENTS)
             .map(|i| {
                 let a = i as f32 / ELLIPSE_SEGMENTS as f32 * std::f32::consts::TAU;
@@ -95,6 +100,9 @@ fn outline(p: Outline) -> Vec<[f32; 2]> {
 }
 
 pub fn build(p: Outline) -> MeshData {
+    if p == Outline::Sphere {
+        return sphere();
+    }
     let ring = outline(p);
     let smooth = p == Outline::Ellipse;
     let unit = |q: [f32; 2]| [(q[0] + 1.0) / 2.0, (q[1] + 1.0) / 2.0];
@@ -145,6 +153,40 @@ pub fn build(p: Outline) -> MeshData {
     MeshData { vertices, indices }
 }
 
+const SPHERE_SLICES: usize = 32;
+const SPHERE_STACKS: usize = 16;
+
+/// A latitude-longitude sphere in the unit cube with radial normals and no
+/// edges, so only its silhouette glows.
+fn sphere() -> MeshData {
+    use std::f32::consts::{PI, TAU};
+    let mut vertices = Vec::new();
+    for i in 0..=SPHERE_STACKS {
+        let phi = PI * i as f32 / SPHERE_STACKS as f32;
+        for j in 0..=SPHERE_SLICES {
+            let theta = TAU * j as f32 / SPHERE_SLICES as f32;
+            let n = [phi.sin() * theta.cos(), phi.sin() * theta.sin(), -phi.cos()];
+            let [x, y, z] = n.map(|c| (c + 1.0) / 2.0);
+            vertices.push([x, y, z, n[0], n[1], n[2], 1.0, 1.0, 1.0, 1.0]);
+        }
+    }
+    let row = SPHERE_SLICES as u16 + 1;
+    let mut indices = Vec::new();
+    for i in 0..SPHERE_STACKS as u16 {
+        for j in 0..SPHERE_SLICES as u16 {
+            let (a, b) = (i * row + j, (i + 1) * row + j);
+            // Skip the triangles that collapse at the poles.
+            if i > 0 {
+                indices.extend([a, a + 1, b]);
+            }
+            if i + 1 < SPHERE_STACKS as u16 {
+                indices.extend([a + 1, b + 1, b]);
+            }
+        }
+    }
+    MeshData { vertices, indices }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,7 +210,7 @@ mod tests {
     /// vertical creases; the cylinder's side seams stay dark.
     #[test]
     fn edge_coordinates_vanish_on_true_edges_only() {
-        for p in OUTLINES {
+        for p in OUTLINES.into_iter().filter(|p| *p != Outline::Sphere) {
             let m = build(p);
             let on_edge = |v: &&Vertex| v[6..].contains(&0.0);
             let is_cap = |v: &&Vertex| v[5] != 0.0;

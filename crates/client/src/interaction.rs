@@ -391,7 +391,10 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
             out.push(Command::Doc(DocOp::Create {
                 profile,
                 axis: normal_axis(on.normal),
-                bounds: drawn(on.normal, from, to),
+                bounds: match profile {
+                    Profile::Sphere => ball(on.normal, drawn(on.normal, from, to)),
+                    _ => drawn(on.normal, from, to),
+                },
             }));
             out.push(Command::UseTool(Tool::Select));
             Mode::Idle
@@ -852,6 +855,27 @@ pub fn drawn(normal: Face, a: CellVec, b: CellVec) -> CellBox {
         h: Extent(h),
         d: Extent(d),
     }
+}
+
+/// A sphere drawn as `flat`: as deep along `normal` as the lesser of its two
+/// drawn extents, sitting on the plane and growing out along `normal`.
+pub fn ball(normal: Face, flat: CellBox) -> CellBox {
+    let k = face_axis(normal);
+    let [u, v] = in_plane(normal);
+    let n = extent(flat, u).min(extent(flat, v));
+    let mut out = flat;
+    let min = [out.min.x, out.min.y, out.min.z][k];
+    let min = if face_sign(normal) < 0.0 {
+        Cell(min.0 - n as i32)
+    } else {
+        min
+    };
+    match k {
+        0 => (out.min.x, out.w) = (min, Extent(n)),
+        1 => (out.min.y, out.h) = (min, Extent(n)),
+        _ => (out.min.z, out.d) = (min, Extent(n)),
+    }
+    out
 }
 
 /// Push/pull writes: the extent along the face's axis grows by `delta`, and
@@ -2188,6 +2212,52 @@ mod tests {
                 Change::set(n, Attr::W(Extent(4))),
                 Change::set(n, Attr::D(Extent(0))),
             ])
+        );
+    }
+
+    fn sphere_from(sight: Sight, down: Pointer, up: Pointer) -> CellBox {
+        let (_, cmds) = run_in(
+            sight,
+            &Builder::new(),
+            Tool::Draw(Profile::Sphere),
+            State::default(),
+            vec![Event::Down(Button::Primary, down), Event::Up(up)],
+        );
+        match &cmds[0] {
+            Command::Doc(DocOp::Create {
+                profile: Profile::Sphere,
+                bounds,
+                ..
+            }) => *bounds,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sphere_drawn_on_the_ground_rises_as_deep_as_its_lesser_side() {
+        let b = sphere_from(TOP, above(1.5, 2.5), above(6.5, 4.5));
+        assert_eq!(
+            b,
+            CellBox {
+                min: CellVec::new(1, 2, 0),
+                w: Extent(6),
+                h: Extent(3),
+                d: Extent(3),
+            }
+        );
+    }
+
+    #[test]
+    fn a_sphere_drawn_in_a_front_view_grows_toward_the_viewer() {
+        let b = sphere_from(FRONT, ahead(0.5, 0.5), ahead(3.5, 3.5));
+        assert_eq!(
+            b,
+            CellBox {
+                min: CellVec::new(0, -4, 0),
+                w: Extent(4),
+                h: Extent(4),
+                d: Extent(4),
+            }
         );
     }
 }

@@ -157,7 +157,7 @@ fn usable(look: &Look, q: &Quad, face: Face) -> (f32, f32) {
     }
     let (fu, fv) = match profile {
         Profile::Rect => (1.0, 1.0),
-        Profile::Ellipse => (
+        Profile::Ellipse | Profile::Sphere => (
             std::f32::consts::FRAC_1_SQRT_2,
             std::f32::consts::FRAC_1_SQRT_2,
         ),

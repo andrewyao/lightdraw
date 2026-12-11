@@ -95,6 +95,9 @@ pub fn enter(
     profile: Profile,
     axis: Axis,
 ) -> Option<(f64, DVec3)> {
+    if profile == Profile::Sphere {
+        return enter_ellipsoid(ray, min, max);
+    }
     let [iu, iv, iw] = frame_axes(axis);
     let (o, d) = (ray.origin, ray.dir);
     let (hu, hv) = ((max[iu] - min[iu]) / 2.0, (max[iv] - min[iv]) / 2.0);
@@ -174,6 +177,26 @@ pub fn enter(
     Some((t_in, n.normalize()))
 }
 
+/// Where the ray enters the ellipsoid inscribed in the box, with its world
+/// normal.
+fn enter_ellipsoid(ray: &Ray, min: DVec3, max: DVec3) -> Option<(f64, DVec3)> {
+    let (c, r) = ((min + max) / 2.0, (max - min) / 2.0);
+    if r.min_element() <= 0.0 {
+        return None;
+    }
+    let (o, d) = ((ray.origin - c) / r, ray.dir / r);
+    let (a, b, k) = (d.dot(d), 2.0 * o.dot(d), o.dot(o) - 1.0);
+    let disc = b * b - 4.0 * a * k;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / (2.0 * a);
+    if t < 0.0 {
+        return None;
+    }
+    Some((t, ((o + d * t) / r).normalize()))
+}
+
 /// Outline half-planes `na * a + nb * b <= c` in profile coordinates.
 fn sides(outline: Outline) -> &'static [(f64, f64, f64)] {
     match outline {
@@ -204,6 +227,7 @@ fn sides(outline: Outline) -> &'static [(f64, f64, f64)] {
         Outline::Triangle => &[(0.0, -1.0, 1.0), (2.0, 1.0, 1.0), (-2.0, 1.0, 1.0)],
         // Vertices at (-1, +-1) and (1, 0).
         Outline::TriangleU => &[(-1.0, 0.0, 1.0), (1.0, 2.0, 1.0), (1.0, -2.0, 1.0)],
+        Outline::Sphere => unreachable!("tested by `enter_ellipsoid`"),
     }
 }
 
@@ -464,5 +488,21 @@ mod tests {
         let side = |y, z| straight([10.0, y, z], -DVec3::X);
         assert!(tri(side(2.0, 3.6), Axis::X), "apex up, toward +z");
         assert!(!tri(side(0.3, 3.7), Axis::X), "beside the apex");
+    }
+
+    #[test]
+    fn a_sphere_is_hit_at_its_centre_and_missed_at_its_box_corner() {
+        let (lo, hi) = (DVec3::ZERO, DVec3::new(6.0, 4.0, 4.0));
+        let ball =
+            |from: [f64; 3], dir| enter(&straight(from, dir), lo, hi, Profile::Sphere, Axis::Z);
+        let (t, n) = ball([3.0, 2.0, 10.0], -DVec3::Z).expect("through the centre");
+        assert!((t - 6.0).abs() < 1e-9, "enters at the top: {t}");
+        assert!(near(n, DVec3::Z), "{n}");
+        assert!(
+            ball([0.4, 0.4, 10.0], -DVec3::Z).is_none(),
+            "inside the box, outside the ball"
+        );
+        let (_, n) = ball([-10.0, 2.0, 2.0], DVec3::X).expect("from the side");
+        assert!(near(n, -DVec3::X), "{n}");
     }
 }

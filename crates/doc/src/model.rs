@@ -147,6 +147,8 @@ pub enum Profile {
     /// Isosceles, apex at the middle of the high edge of the second in-plane
     /// axis in x, y, z order.
     Triangle,
+    /// An ellipsoid inscribed in the box. Ignores `Axis`.
+    Sphere,
 }
 
 /// What a connector draws at its `To` end.
@@ -535,5 +537,7 @@ mod wire_tests {
         }
         let new = postcard::to_allocvec(&Change::set(n, Attr::Profile(Profile::Triangle))).unwrap();
         assert_eq!(new, [3, 7, 0, 1, 6, 4], "appended after the old ones");
+        let new = postcard::to_allocvec(&Change::set(n, Attr::Profile(Profile::Sphere))).unwrap();
+        assert_eq!(new, [3, 7, 0, 1, 6, 5], "appended after Triangle");
     }
 }

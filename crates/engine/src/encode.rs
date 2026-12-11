@@ -104,9 +104,15 @@ impl DrawList {
             toward,
             half: 0.5 / camera.px_per_cell(0.0, size),
         });
+        let square = (camera.projection == Projection::Orthographic)
+            .then(|| (0..3).filter(|&k| toward[k] != 0.0).collect::<Vec<_>>())
+            .and_then(|axes| match axes[..] {
+                [k] => Some(k),
+                _ => None,
+            });
         for e in visible {
             let lens = self.lens();
-            self.body(e, eye);
+            self.body(e, eye, square);
             if let Some(view) = &edge_on {
                 self.edge(e, eye, view);
             }
@@ -171,12 +177,23 @@ impl DrawList {
         }
     }
 
-    fn body(&mut self, e: &Entry, eye: DVec3) {
+    /// `square` is the axis an orthographic view looks straight down, if any.
+    fn body(&mut self, e: &Entry, eye: DVec3, square: Option<usize>) {
         let line = |c: [f32; 4]| Shade { fill: c, ..e.shade };
         {
             match &e.look {
                 Look::Solid { profile, axis } => {
-                    let mesh = mesh::index(*profile, *axis);
+                    // Square to an axis-aligned orthographic view, a sphere's
+                    // silhouette is the cylinder's along that axis, which
+                    // brings the ellipse's flat fill and border with it.
+                    let (profile, axis) = match (profile, square) {
+                        (doc::Profile::Sphere, Some(k)) => (
+                            doc::Profile::Ellipse,
+                            [doc::Axis::X, doc::Axis::Y, doc::Axis::Z][k],
+                        ),
+                        _ => (*profile, *axis),
+                    };
+                    let mesh = mesh::index(profile, axis);
                     let axis = match axis {
                         doc::Axis::X => AXIS_X,
                         doc::Axis::Y => AXIS_Y,
@@ -543,7 +560,7 @@ mod tests {
         let mut list = DrawList::default();
         list.encode(&scene, &cam, [800, 600]);
         let counts: Vec<usize> = list.solids.iter().map(Vec::len).collect();
-        assert_eq!(counts, vec![0, 1, 0, 1, 0, 0]);
+        assert_eq!(counts, vec![0, 1, 0, 1, 0, 0, 0]);
         assert_eq!(list.solids[3][0][3], AXIS_Y);
         assert_eq!(list.lines.len(), 12);
     }

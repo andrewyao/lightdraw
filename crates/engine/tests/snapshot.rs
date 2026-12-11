@@ -703,3 +703,43 @@ fn a_flat_view_fills_a_triangle_with_its_apex_up_and_its_top_corners_empty() {
         );
     }
 }
+
+#[test]
+fn a_flat_view_draws_a_sphere_as_its_inscribed_ellipse() {
+    let mut b = Builder::new();
+    let page = b.page();
+    b.shape(
+        page,
+        Profile::Sphere,
+        Axis::Z,
+        [-3, -2, 0],
+        [6, 4, 4],
+        [255, 40, 40, 255],
+    );
+    for (view, target, corner, centre) in [
+        (
+            engine::View::Top,
+            DVec3::ZERO,
+            DVec3::new(-2.8, -1.8, 4.0),
+            DVec3::new(0.0, 0.0, 4.0),
+        ),
+        (
+            engine::View::Front,
+            DVec3::new(0.0, 0.0, 2.0),
+            DVec3::new(-2.8, -2.0, 3.8),
+            DVec3::new(0.0, -2.0, 2.0),
+        ),
+    ] {
+        let shot = flat_view(&b, view, target, 8.0);
+        assert!(
+            is_fill(shot.rgb(centre)),
+            "{view:?}: centre {:?}",
+            shot.rgb(centre)
+        );
+        let c = shot.rgb(corner);
+        assert!(
+            c.iter().all(|&v| v < 60),
+            "{view:?}: box corner is background {c:?}"
+        );
+    }
+}
