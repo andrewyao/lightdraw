@@ -11,7 +11,13 @@ Build the client, then serve it from the room server. Run both from the reposito
 cargo run -p server
 ```
 
-The server listens on :8080 and serves `crates/client/dist`. Open http://localhost:8080/. A first visit opens a new document named Untitled; click its name, bottom left, to rename it. Later visits show the document list: start a new document, or open one this browser has opened before. The list (ids, local names, last opened) lives in this browser's localStorage. A new document is kept in this browser's IndexedDB: it opens, edits, and saves with no server connection, and only this browser can open it. A document opened from a server link (`/#id` for an id this browser did not create) syncs with the server over `/ws/{id}`. The URL hash is the document id (`[a-z0-9-]`). Bottom left, Documents goes back to the list and New starts another Untitled document.
+The server listens on :8080 and serves `crates/client/dist`. Open http://localhost:8080/. A first visit opens a new document named Untitled; click its name, bottom left, to rename it. Later visits show the document list: start a new document, or open one this browser has opened before. The list (ids, local names, last opened) lives in this browser's localStorage. The URL hash is the document id (`[a-z0-9-]`). Bottom left, Documents goes back to the list and New starts another Untitled document.
+
+Documents are local-first. A new document is kept in this browser's IndexedDB: it opens, edits, and saves with no server connection. Nothing leaves the browser until you click Share. Share starts a session on the server from your copy, copies the page's link to the clipboard, and shows "shared · online". Anyone who opens the link joins the session as a guest and edits live with you. Your browser keeps saving its copy while you share; Stop sharing leaves the session and keeps editing the copy alone.
+
+Guests keep nothing: a guest's browser never writes IndexedDB. The server holds a document only while its session is live, in memory. When the last person leaves, the session lasts 60 s more (`LIGHTDRAW_GRACE_MS`) so a reload can rejoin, then the server drops it. A guest who opens the link after that sees "This session has ended". Anyone holding a copy can click Share again to start a new session with their latest content.
+
+Documents created before this, which the server stored, stay reachable: the server reads the room it saved, and never writes it. A browser that listed such a document joins its session and starts keeping a copy, so the document moves into the browsers that listed it.
 
 ## Controls
 
