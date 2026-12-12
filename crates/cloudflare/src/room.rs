@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use doc::{Authority, ClientId, Start, Step, To};
+use doc::{Authority, ClientId, Opening, Start, Step, To};
 use futures::StreamExt;
 use worker::{
     DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State, Storage,
@@ -131,20 +131,21 @@ impl Shared {
         let mut slot = self.live.borrow_mut();
         let joined = match slot.as_mut() {
             Some(live) => live.auth.connect(first).ok(),
-            None => match Authority::start(first) {
-                Err(_) => None,
-                Ok(Start::Seeded { room, client, step }) => {
-                    *slot = Some(Live::new(*room));
-                    Some((client, step))
-                }
-                Ok(Start::Ended(ended)) => match self.legacy() {
+            None => match Authority::opening(first) {
+                Err(_) | Ok(Opening::Listen) => None,
+                Ok(Opening::Seed) => Authority::start(first).ok().map(|s| {
+                    let Start { room, client, step } = s;
+                    *slot = Some(Live::new(room));
+                    (client, step)
+                }),
+                Ok(Opening::Hello) => match self.legacy() {
                     Some(mut auth) => {
                         let joined = auth.connect(first).ok();
                         *slot = Some(Live::new(auth));
                         joined
                     }
                     None => {
-                        let _ = ws.send_with_bytes(ended.as_bytes());
+                        let _ = ws.send_with_bytes(Authority::ended().as_bytes());
                         None
                     }
                 },

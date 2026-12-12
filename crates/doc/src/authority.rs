@@ -41,17 +41,23 @@ pub struct Step {
     pub send: Vec<(To, Frame)>,
 }
 
-/// What a socket's first frame does when no room is live.
+/// What a frame asks of a room from a socket that is not a member yet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// A holder waits to be rung. No room starts for it.
+    Listen,
+    /// Join the live room.
+    Hello,
+    /// Start the room from this document, or join it if live.
+    Seed,
+}
+
+/// A room a `Seed` built. `step` holds its sender's `Welcome`.
 #[derive(Debug)]
-pub enum Start {
-    /// A `Seed` built this room. `step` holds its sender's `Welcome`.
-    Seeded {
-        room: Box<Authority>,
-        client: ClientId,
-        step: Step,
-    },
-    /// A `Hello` found no session. Send this frame and close the socket.
-    Ended(Frame),
+pub struct Start {
+    pub room: Authority,
+    pub client: ClientId,
+    pub step: Step,
 }
 
 #[derive(Debug)]
@@ -136,29 +142,46 @@ impl Authority {
         Ok(room)
     }
 
-    /// Handles a socket's first frame for a shell with no room live. A
-    /// `Seed` builds the room and welcomes its sender, who keeps its
-    /// `resume` id. A `Hello` cannot: the session it wants has ended.
-    pub fn start(first: &[u8]) -> Result<Start, WireError> {
-        match wire::decode(first)? {
-            ClientMsg::Seed { resume, snapshot } => {
-                let mut room =
-                    Authority::restore(Some(&snapshot), []).map_err(|_| WireError::Malformed)?;
-                let resume = resume.filter(|c| c.0 != 0);
-                if let Some(c) = resume {
-                    room.next_client = room.next_client.max(c.0 + 1);
-                    room.issued.insert(c);
-                }
-                let (client, step) = room.welcome(resume);
-                Ok(Start::Seeded {
-                    room: Box::new(room),
-                    client,
-                    step,
-                })
-            }
-            ClientMsg::Hello { .. } => Ok(Start::Ended(wire::frame(&ServerMsg::Ended))),
-            _ => Err(WireError::Unexpected),
+    /// Says what `frame` asks of a room before its socket is a member.
+    /// `Submit` and `Presence` are `Unexpected`.
+    pub fn opening(frame: &[u8]) -> Result<Opening, WireError> {
+        match wire::decode(frame)? {
+            ClientMsg::Listen => Ok(Opening::Listen),
+            ClientMsg::Hello { .. } => Ok(Opening::Hello),
+            ClientMsg::Seed { .. } => Ok(Opening::Seed),
+            ClientMsg::Submit { .. } | ClientMsg::Presence(_) => Err(WireError::Unexpected),
         }
+    }
+
+    /// Builds a room from a `Seed` and welcomes its sender, who keeps its
+    /// `resume` id. Any other frame is `Unexpected`.
+    pub fn start(seed: &[u8]) -> Result<Start, WireError> {
+        let ClientMsg::Seed { resume, snapshot } = wire::decode(seed)? else {
+            return Err(WireError::Unexpected);
+        };
+        let mut room = Authority::restore(Some(&snapshot), []).map_err(|_| WireError::Malformed)?;
+        let resume = resume.filter(|c| c.0 != 0);
+        if let Some(c) = resume {
+            room.next_client = room.next_client.max(c.0 + 1);
+            room.issued.insert(c);
+        }
+        let (client, step) = room.welcome(resume);
+        Ok(Start { room, client, step })
+    }
+
+    /// Tells a listener that someone wants the document.
+    pub fn ring() -> Frame {
+        wire::frame(&ServerMsg::Ring)
+    }
+
+    /// Tells the last member the room is gone and it listens again.
+    pub fn alone() -> Frame {
+        wire::frame(&ServerMsg::Alone)
+    }
+
+    /// Tells a `Hello` that nobody holding the document answered.
+    pub fn ended() -> Frame {
+        wire::frame(&ServerMsg::Ended)
     }
 
     /// Bytes that `restore` accepts, covering everything logged so far. Holds
@@ -185,7 +208,9 @@ impl Authority {
         match wire::decode(first)? {
             ClientMsg::Hello { resume } => Ok(self.welcome(resume)),
             ClientMsg::Seed { .. } => Ok(self.welcome(None)),
-            _ => Err(WireError::Unexpected),
+            ClientMsg::Listen | ClientMsg::Submit { .. } | ClientMsg::Presence(_) => {
+                Err(WireError::Unexpected)
+            }
         }
     }
 
@@ -222,7 +247,9 @@ impl Authority {
     /// The shell closes that socket and calls `disconnect`.
     pub fn receive(&mut self, from: ClientId, frame: &[u8]) -> Result<Step, WireError> {
         match wire::decode(frame)? {
-            ClientMsg::Hello { .. } | ClientMsg::Seed { .. } => Err(WireError::Unexpected),
+            ClientMsg::Hello { .. } | ClientMsg::Seed { .. } | ClientMsg::Listen => {
+                Err(WireError::Unexpected)
+            }
             ClientMsg::Presence(p) => {
                 self.presence.insert(from, p.clone());
                 let msg = ServerMsg::Presence {

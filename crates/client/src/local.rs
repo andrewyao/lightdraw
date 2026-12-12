@@ -38,10 +38,9 @@ impl LocalRoom {
     /// here; any the room rejects are rolled back in the replica.
     pub fn adopt(replica: &mut Replica) -> LocalRoom {
         let seed = replica.seed();
-        let Ok(Start::Seeded { room, client, step }) = Authority::start(seed.as_bytes()) else {
-            unreachable!("a replica's own seed starts a room");
-        };
-        let mut room = LocalRoom { authority: *room };
+        let Start { room, client, step } =
+            Authority::start(seed.as_bytes()).expect("a replica's own seed starts a room");
+        let mut room = LocalRoom { authority: room };
         let welcome = step
             .send
             .into_iter()

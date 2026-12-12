@@ -24,8 +24,9 @@ use crate::model::{Change, ClientId};
 use crate::replica::{BatchNo, Presence};
 
 /// 2 added `Profile::Triangle` and `Profile::Sphere`. 3 added
-/// `ClientMsg::Seed` and `ServerMsg::Ended`.
-pub(crate) const VERSION: u8 = 3;
+/// `ClientMsg::Seed` and `ServerMsg::Ended`. 4 added `ClientMsg::Listen`,
+/// `ServerMsg::Ring`, and `ServerMsg::Alone`.
+pub(crate) const VERSION: u8 = 4;
 
 /// One WebSocket binary message. Opaque to shells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,10 @@ pub(crate) enum ClientMsg {
         resume: Option<ClientId>,
         snapshot: Vec<u8>,
     },
+    /// "I hold this document; ring me when someone wants it." The first
+    /// frame of a holder's idle socket, or its reply to `Alone`. Carries no
+    /// document, so no room starts for it.
+    Listen,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -108,6 +113,13 @@ pub(crate) enum ServerMsg {
     /// The reply to a `Hello` when no room is live: the session ended. The
     /// server closes the socket after it.
     Ended,
+    /// To a listener: someone wants this document. The reply is a `Seed`
+    /// on the same socket.
+    Ring,
+    /// To the last member: the room is down to you and its document is
+    /// gone. The socket is a listener now; frames still in flight are
+    /// ignored.
+    Alone,
 }
 
 /// One record on disk. Replaying records in order rebuilds the document,
@@ -200,6 +212,7 @@ mod pins {
         match m {
             ClientMsg::Hello { .. } | ClientMsg::Submit { .. } | ClientMsg::Presence(_) => 1,
             ClientMsg::Seed { .. } => 3,
+            ClientMsg::Listen => 4,
         }
     }
 
@@ -211,6 +224,7 @@ mod pins {
             | ServerMsg::Rejected { .. }
             | ServerMsg::Presence { .. } => 1,
             ServerMsg::Ended => 3,
+            ServerMsg::Ring | ServerMsg::Alone => 4,
         }
     }
 
@@ -221,7 +235,10 @@ mod pins {
             snapshot: Vec::new(),
         };
         assert!(client(&seed) <= VERSION);
+        assert!(client(&ClientMsg::Listen) <= VERSION);
         assert!(server(&ServerMsg::Ended) <= VERSION);
+        assert!(server(&ServerMsg::Ring) <= VERSION);
+        assert!(server(&ServerMsg::Alone) <= VERSION);
         assert!(profile(Profile::Sphere) <= VERSION);
         assert!(kind(Kind::Instance) <= VERSION);
         assert!(small(Tip::Arrow, Axis::Z, Face::PosZ) <= VERSION);

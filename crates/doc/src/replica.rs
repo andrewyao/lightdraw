@@ -159,10 +159,27 @@ impl Replica {
         })
     }
 
-    /// True if `frame` says the session ended: the room was not live and
-    /// this socket's first frame was a `Hello`.
+    /// True if `frame` says the session ended: this socket's `Hello` found
+    /// no room, and no holder answered.
     pub fn ended(frame: &[u8]) -> bool {
         matches!(wire::decode(frame), Ok(ServerMsg::Ended))
+    }
+
+    /// The first frame of a holder's idle socket, and its reply to `Alone`.
+    /// The server answers with `Ring` when someone wants the document.
+    pub fn listen() -> Frame {
+        wire::frame(&ClientMsg::Listen)
+    }
+
+    /// True if `frame` rings a listener. Reply with `seed` on the same socket.
+    pub fn rung(frame: &[u8]) -> bool {
+        matches!(wire::decode(frame), Ok(ServerMsg::Ring))
+    }
+
+    /// True if `frame` says the room is down to this replica and is gone.
+    /// Edits not yet acked were not applied by the room.
+    pub fn alone(frame: &[u8]) -> bool {
+        matches!(wire::decode(frame), Ok(ServerMsg::Alone))
     }
 
     /// Adopts the server's state after a reconnect. Replaces the confirmed
@@ -278,7 +295,9 @@ impl Replica {
         let mut rejected = None;
         let mut peers_changed = false;
         match wire::decode(frame)? {
-            ServerMsg::Welcome { .. } | ServerMsg::Ended => return Err(WireError::Unexpected),
+            ServerMsg::Welcome { .. } | ServerMsg::Ended | ServerMsg::Ring | ServerMsg::Alone => {
+                return Err(WireError::Unexpected);
+            }
             ServerMsg::Committed { seq, changes } => {
                 if seq > self.seq {
                     self.seq = seq;

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use doc::{Authority, ClientId, Start, Step, To, WireError};
+use doc::{Authority, ClientId, Opening, Start, Step, To, WireError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -367,13 +367,15 @@ impl Room {
         if let Some(auth) = &mut self.auth {
             return auth.connect(first).map(Some);
         }
-        match Authority::start(first)? {
-            Start::Seeded { room, client, step } => {
+        match Authority::opening(first)? {
+            Opening::Listen => Err(WireError::Unexpected),
+            Opening::Seed => {
+                let Start { room, client, step } = Authority::start(first)?;
                 info!(room = self.name.as_str(), "session started from a seed");
-                self.auth = Some(*room);
+                self.auth = Some(room);
                 Ok(Some((client, step)))
             }
-            Start::Ended(ended) => match self.legacy(config) {
+            Opening::Hello => match self.legacy(config) {
                 Some(mut auth) => {
                     let joined = auth.connect(first)?;
                     info!(
@@ -384,6 +386,7 @@ impl Room {
                     Ok(Some(joined))
                 }
                 None => {
+                    let ended = Authority::ended();
                     let _ = out.send(Out::Frame(Bytes::copy_from_slice(ended.as_bytes())));
                     Ok(None)
                 }
