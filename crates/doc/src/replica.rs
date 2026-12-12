@@ -149,6 +149,22 @@ impl Replica {
         })
     }
 
+    /// A first frame that starts the room from this replica's document if no
+    /// session is live. A live room ignores the document and grants a fresh
+    /// id, which `rejoin` adopts.
+    pub fn seed(&self) -> Frame {
+        wire::frame(&ClientMsg::Seed {
+            resume: Some(self.client),
+            snapshot: crate::authority::seed(&self.doc),
+        })
+    }
+
+    /// True if `frame` says the session ended: the room was not live and
+    /// this socket's first frame was a `Hello`.
+    pub fn ended(frame: &[u8]) -> bool {
+        matches!(wire::decode(frame), Ok(ServerMsg::Ended))
+    }
+
     /// Adopts the server's state after a reconnect. Replaces the confirmed
     /// state with the snapshot, drops queued batches the server reports
     /// settled, re-applies the rest on top, and returns exactly those to send
@@ -262,7 +278,7 @@ impl Replica {
         let mut rejected = None;
         let mut peers_changed = false;
         match wire::decode(frame)? {
-            ServerMsg::Welcome { .. } => return Err(WireError::Unexpected),
+            ServerMsg::Welcome { .. } | ServerMsg::Ended => return Err(WireError::Unexpected),
             ServerMsg::Committed { seq, changes } => {
                 if seq > self.seq {
                     self.seq = seq;

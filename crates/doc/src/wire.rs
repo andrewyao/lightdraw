@@ -23,8 +23,9 @@ use crate::doc::Reject;
 use crate::model::{Change, ClientId};
 use crate::replica::{BatchNo, Presence};
 
-/// 2 added `Profile::Triangle` and `Profile::Sphere`.
-pub(crate) const VERSION: u8 = 2;
+/// 2 added `Profile::Triangle` and `Profile::Sphere`. 3 added
+/// `ClientMsg::Seed` and `ServerMsg::Ended`.
+pub(crate) const VERSION: u8 = 3;
 
 /// One WebSocket binary message. Opaque to shells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +63,14 @@ pub(crate) enum ClientMsg {
     },
     /// Full replacement of this client's presence. Lossy and idempotent.
     Presence(Presence),
+    /// A first frame that may start the room. With no room live, the
+    /// server builds one from `snapshot` (bytes `Authority::restore`
+    /// accepts) and `resume` keeps its id. A live room ignores both and
+    /// treats this as a fresh `Hello`.
+    Seed {
+        resume: Option<ClientId>,
+        snapshot: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +105,9 @@ pub(crate) enum ServerMsg {
         client: ClientId,
         state: Option<Presence>,
     },
+    /// The reply to a `Hello` when no room is live: the session ended. The
+    /// server closes the socket after it.
+    Ended,
 }
 
 /// One record on disk. Replaying records in order rebuilds the document,
@@ -184,8 +196,32 @@ mod pins {
         t.max(a).max(f)
     }
 
+    fn client(m: &ClientMsg) -> u8 {
+        match m {
+            ClientMsg::Hello { .. } | ClientMsg::Submit { .. } | ClientMsg::Presence(_) => 1,
+            ClientMsg::Seed { .. } => 3,
+        }
+    }
+
+    fn server(m: &ServerMsg) -> u8 {
+        match m {
+            ServerMsg::Welcome { .. }
+            | ServerMsg::Committed { .. }
+            | ServerMsg::Acked { .. }
+            | ServerMsg::Rejected { .. }
+            | ServerMsg::Presence { .. } => 1,
+            ServerMsg::Ended => 3,
+        }
+    }
+
     #[test]
     fn version_covers_every_variant() {
+        let seed = ClientMsg::Seed {
+            resume: None,
+            snapshot: Vec::new(),
+        };
+        assert!(client(&seed) <= VERSION);
+        assert!(server(&ServerMsg::Ended) <= VERSION);
         assert!(profile(Profile::Sphere) <= VERSION);
         assert!(kind(Kind::Instance) <= VERSION);
         assert!(small(Tip::Arrow, Axis::Z, Face::PosZ) <= VERSION);

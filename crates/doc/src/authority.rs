@@ -8,7 +8,7 @@
 //! The room task owns its `Authority` exclusively, so the total order is
 //! single-writer by construction and needs no lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::doc::Doc;
 use crate::model::ClientId;
@@ -41,6 +41,19 @@ pub struct Step {
     pub send: Vec<(To, Frame)>,
 }
 
+/// What a socket's first frame does when no room is live.
+#[derive(Debug)]
+pub enum Start {
+    /// A `Seed` built this room. `step` holds its sender's `Welcome`.
+    Seeded {
+        room: Box<Authority>,
+        client: ClientId,
+        step: Step,
+    },
+    /// A `Hello` found no session. Send this frame and close the socket.
+    Ended(Frame),
+}
+
 #[derive(Debug)]
 pub struct Corrupt {
     /// Index of the first unreadable log record, or None for the snapshot.
@@ -59,6 +72,10 @@ pub struct Authority {
     last_batch: HashMap<ClientId, BatchNo>,
     /// Connected clients only. Not persisted.
     presence: HashMap<ClientId, Presence>,
+    /// Ids this authority granted or was seeded with. Only these resume: an
+    /// id from an earlier session or another copy's room may belong to
+    /// someone else here. Not persisted.
+    issued: HashSet<ClientId>,
 }
 
 impl Authority {
@@ -87,6 +104,7 @@ impl Authority {
             next_client: snap.next_client,
             last_batch: snap.last_batch.into_iter().collect(),
             presence: HashMap::new(),
+            issued: HashSet::new(),
         };
         for (i, bytes) in log.into_iter().enumerate() {
             match wire::decode(bytes).map_err(|_| Corrupt { at: Some(i) })? {
@@ -110,8 +128,37 @@ impl Authority {
                 }
             }
         }
+        // A snapshot made from a document alone does not know which ids
+        // were granted. Every id that minted a node was.
+        let minted = room.doc.ids().iter().map(|n| n.client.0).max();
+        room.next_client = room.next_client.max(minted.map_or(1, |c| c + 1));
         room.doc.collect_detached();
         Ok(room)
+    }
+
+    /// Handles a socket's first frame for a shell with no room live. A
+    /// `Seed` builds the room and welcomes its sender, who keeps its
+    /// `resume` id. A `Hello` cannot: the session it wants has ended.
+    pub fn start(first: &[u8]) -> Result<Start, WireError> {
+        match wire::decode(first)? {
+            ClientMsg::Seed { resume, snapshot } => {
+                let mut room =
+                    Authority::restore(Some(&snapshot), []).map_err(|_| WireError::Malformed)?;
+                let resume = resume.filter(|c| c.0 != 0);
+                if let Some(c) = resume {
+                    room.next_client = room.next_client.max(c.0 + 1);
+                    room.issued.insert(c);
+                }
+                let (client, step) = room.welcome(resume);
+                Ok(Start::Seeded {
+                    room: Box::new(room),
+                    client,
+                    step,
+                })
+            }
+            ClientMsg::Hello { .. } => Ok(Start::Ended(wire::frame(&ServerMsg::Ended))),
+            _ => Err(WireError::Unexpected),
+        }
     }
 
     /// Bytes that `restore` accepts, covering everything logged so far. Holds
@@ -127,19 +174,28 @@ impl Authority {
         })
     }
 
-    /// Handles a socket's first frame. Assigns or resumes a `ClientId`. The
-    /// step holds the `Welcome` for that client. An unknown `resume` id gets a
-    /// fresh id, and the step logs the grant so a restart never reissues it. If the resumed id still has an open socket, the shell closes
-    /// the old socket and routes the id to the new one.
-    pub fn connect(&mut self, hello: &[u8]) -> Result<(ClientId, Step), WireError> {
-        let ClientMsg::Hello { resume } = wire::decode(hello)? else {
-            return Err(WireError::Unexpected);
-        };
+    /// Handles a socket's first frame on a live room. Assigns or resumes a
+    /// `ClientId`. The step holds the `Welcome` for that client. A `Hello`
+    /// resumes only an id this authority issued; any other gets a fresh id,
+    /// and the step logs the grant. A `Seed` always gets a fresh id: its
+    /// snapshot and its id come from another room. If the resumed id still
+    /// has an open socket, the shell closes the old socket and routes the id
+    /// to the new one.
+    pub fn connect(&mut self, first: &[u8]) -> Result<(ClientId, Step), WireError> {
+        match wire::decode(first)? {
+            ClientMsg::Hello { resume } => Ok(self.welcome(resume)),
+            ClientMsg::Seed { .. } => Ok(self.welcome(None)),
+            _ => Err(WireError::Unexpected),
+        }
+    }
+
+    fn welcome(&mut self, resume: Option<ClientId>) -> (ClientId, Step) {
         let (client, log) = match resume {
-            Some(c) if c.0 != 0 && c.0 < self.next_client => (c, None),
+            Some(c) if self.issued.contains(&c) => (c, None),
             _ => {
                 let c = ClientId(self.next_client);
                 self.next_client += 1;
+                self.issued.insert(c);
                 let grant = LogRecord(wire::encode(&LogEntry::Grant { client: c }));
                 (c, Some(grant))
             }
@@ -153,20 +209,20 @@ impl Authority {
             doc: self.doc.dump(),
             peers,
         };
-        Ok((
+        (
             client,
             Step {
                 log,
                 send: vec![(To::One(client), wire::frame(&welcome))],
             },
-        ))
+        )
     }
 
     /// Handles any later frame. An `Err` means the client broke the protocol.
     /// The shell closes that socket and calls `disconnect`.
     pub fn receive(&mut self, from: ClientId, frame: &[u8]) -> Result<Step, WireError> {
         match wire::decode(frame)? {
-            ClientMsg::Hello { .. } => Err(WireError::Unexpected),
+            ClientMsg::Hello { .. } | ClientMsg::Seed { .. } => Err(WireError::Unexpected),
             ClientMsg::Presence(p) => {
                 self.presence.insert(from, p.clone());
                 let msg = ServerMsg::Presence {
@@ -238,4 +294,16 @@ impl Authority {
         let b = self.last_batch.entry(client).or_default();
         *b = (*b).max(batch);
     }
+}
+
+/// Bytes `Authority::restore` accepts, holding `doc` and nothing else: no
+/// sequence, no settled batches. Restoring them grants ids above every id
+/// that minted a node in `doc`.
+pub fn seed(doc: &Doc) -> Vec<u8> {
+    wire::encode(&Snapshot {
+        seq: Seq(0),
+        next_client: 1,
+        last_batch: Vec::new(),
+        doc: doc.dump(),
+    })
 }

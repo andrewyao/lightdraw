@@ -20,7 +20,7 @@ mod replica;
 mod resolve;
 mod wire;
 
-pub use authority::{Authority, Corrupt, LogRecord, Step, To};
+pub use authority::{Authority, Corrupt, LogRecord, Start, Step, To, seed};
 pub use doc::{Dirty, Doc, Position, Reject};
 pub use model::{
     Attr, AttrKey, Axis, Cell, CellBox, CellVec, Change, ClientId, Endpoint, Extent, Face,
