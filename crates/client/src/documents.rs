@@ -1,6 +1,6 @@
 //! The documents this browser has opened: an index kept in localStorage.
-//! Each document's contents live on the server under its id; only the id,
-//! a local name, and when it was last opened are kept here.
+//! Only the id, a local name, where the contents live, and when it was last
+//! opened are kept here.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,20 @@ pub struct Entry {
     pub name: String,
     /// When it was last opened, in ms since the epoch.
     pub opened: f64,
+    /// Lists saved before documents could live in the browser hold only
+    /// server documents.
+    #[serde(default)]
+    pub home: Home,
+}
+
+/// Where a document's contents live.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Home {
+    /// In this browser's IndexedDB. No server is involved.
+    Browser,
+    /// On the server, synced over the room's socket.
+    #[default]
+    Server,
 }
 
 impl Entry {
@@ -41,7 +55,14 @@ impl Documents {
         self.0.iter().find(|e| e.id == id)
     }
 
-    /// Marks `id` opened at `now`, adding it unnamed if it is new.
+    /// Where `id` lives. An id this browser has not seen came from a link,
+    /// so it lives on the server.
+    pub fn home(&self, id: &str) -> Home {
+        self.get(id).map_or(Home::Server, |e| e.home)
+    }
+
+    /// Marks `id` opened at `now`, adding it unnamed as a server document if
+    /// it is new.
     pub fn open(&mut self, id: &str, now: f64) {
         match self.0.iter_mut().find(|e| e.id == id) {
             Some(e) => e.opened = now,
@@ -49,13 +70,20 @@ impl Documents {
                 id: id.into(),
                 name: String::new(),
                 opened: now,
+                home: Home::Server,
             }),
         }
     }
 
+    /// Adds a new document that lives in this browser.
     pub fn create(&mut self, id: &str, name: &str, now: f64) {
-        self.open(id, now);
-        self.rename(id, name);
+        self.forget(id);
+        self.0.push(Entry {
+            id: id.into(),
+            name: name.trim().into(),
+            opened: now,
+            home: Home::Browser,
+        });
     }
 
     pub fn rename(&mut self, id: &str, name: &str) {
@@ -132,6 +160,26 @@ mod tests {
         assert_eq!(d.get("a").map(|e| e.label()), Some("Floor 2"));
         d.forget("a");
         assert_eq!(d.get("a"), None);
+    }
+
+    #[test]
+    fn created_documents_live_in_the_browser_and_others_on_the_server() {
+        let mut d = Documents::default();
+        d.create("a", "Plan", 1.0);
+        d.open("b", 2.0);
+        assert_eq!(d.home("a"), Home::Browser);
+        assert_eq!(d.home("b"), Home::Server);
+        assert_eq!(d.home("never-seen"), Home::Server);
+        d.open("a", 3.0);
+        assert_eq!(d.home("a"), Home::Browser);
+    }
+
+    #[test]
+    fn lists_saved_before_homes_are_server_documents() {
+        let old = r#"([(id:"abc",name:"Plan",opened:5.0)])"#;
+        let d = Documents::from_ron(old);
+        assert_eq!(d.get("abc").map(|e| e.label()), Some("Plan"));
+        assert_eq!(d.home("abc"), Home::Server);
     }
 
     #[test]
