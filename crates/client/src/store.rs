@@ -60,6 +60,13 @@ impl Store {
             .transaction_with_str_and_mode(DOCUMENTS, IdbTransactionMode::Readwrite)?;
         tx.object_store(DOCUMENTS)?
             .put_with_key(&Uint8Array::from(bytes), &JsValue::from_str(id))?;
+        // A transaction left to auto-commit is aborted if the page unloads
+        // first; an explicit commit survives a reload.
+        #[allow(
+            deprecated,
+            reason = "web-sys flags commit(); it is standard IndexedDB 3"
+        )]
+        let _ = tx.commit();
         Ok(committed(&tx))
     }
 }
