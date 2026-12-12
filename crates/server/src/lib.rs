@@ -3,12 +3,13 @@
 //! `GET /ws/{room}` upgrades to a WebSocket that speaks binary `doc` frames.
 //! Everything else is served from the client's `dist` directory.
 
+pub mod legacy;
 pub mod room;
-pub mod store;
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -28,9 +29,11 @@ use crate::room::{Out, RoomName, Rooms};
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Rooms saved by older servers. Read, never written.
     pub data: PathBuf,
     pub dist: PathBuf,
-    pub snapshot_every: usize,
+    /// How long a session outlives its last socket.
+    pub grace: Duration,
 }
 
 impl Config {
@@ -38,13 +41,12 @@ impl Config {
         Config {
             data,
             dist,
-            snapshot_every: 1000,
+            grace: Duration::from_secs(60),
         }
     }
 }
 
-/// A running server. Drop it only after `shutdown`, or room snapshots may be
-/// skipped (the log still covers them).
+/// A running server. Its rooms live in memory only.
 #[derive(Debug)]
 pub struct Server {
     addr: SocketAddr,
@@ -58,7 +60,7 @@ impl Server {
         let addr = listener.local_addr()?;
         let rooms = Rooms::new(room::Config {
             data: config.data,
-            snapshot_every: config.snapshot_every,
+            grace: config.grace,
         });
         let app = Router::new()
             .route("/ws/{room}", get(upgrade))
@@ -89,7 +91,7 @@ impl Server {
         &self.rooms
     }
 
-    /// Closes every socket, snapshots every room, then stops listening.
+    /// Closes every socket, drops every room, then stops listening.
     pub async fn shutdown(self) -> io::Result<()> {
         self.rooms.shutdown().await;
         let _ = self.stop.send(());
@@ -115,11 +117,11 @@ async fn upgrade(room: RoomName, State(rooms): State<Rooms>, ws: WebSocketUpgrad
     ws.on_upgrade(move |socket| serve_socket(socket, room, rooms))
 }
 
-/// Pumps one socket. Its first binary frame is the hello. Any text frame or
-/// protocol error closes this socket only.
+/// Pumps one socket. Its first binary frame is a hello or a seed. Any text
+/// frame or protocol error closes this socket only.
 async fn serve_socket(socket: WebSocket, room: RoomName, rooms: Rooms) {
     let (mut sink, mut stream) = socket.split();
-    let hello = loop {
+    let first = loop {
         match stream.next().await {
             Some(Ok(Message::Binary(b))) => break b,
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -127,7 +129,10 @@ async fn serve_socket(socket: WebSocket, room: RoomName, rooms: Rooms) {
         }
     };
     let (out, mut inbox) = mpsc::unbounded_channel();
-    let Some(member) = rooms.join(&room, hello, out).await else {
+    let Some(member) = rooms.join(&room, first, out).await else {
+        while let Ok(Out::Frame(b)) = inbox.try_recv() {
+            let _ = sink.send(Message::Binary(b)).await;
+        }
         let _ = sink.send(Message::Close(None)).await;
         return;
     };

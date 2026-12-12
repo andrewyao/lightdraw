@@ -1,9 +1,11 @@
-//! `PORT` (default 8080), `LIGHTDRAW_DATA` (default `./data`), and
-//! `LIGHTDRAW_DIST` (default `crates/client/dist`). `PORT=0` picks a free port
-//! and logs it.
+//! `PORT` (default 8080), `LIGHTDRAW_DATA` (default `./data`, rooms saved by
+//! older servers, only read), `LIGHTDRAW_DIST` (default `crates/client/dist`),
+//! and `LIGHTDRAW_GRACE_MS` (default 60000, how long a session outlives its
+//! last socket). `PORT=0` picks a free port and logs it.
 
 use std::env;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use server::{Config, Server};
 use tokio::net::TcpListener;
@@ -18,10 +20,16 @@ async fn main() -> std::io::Result<()> {
         Err(_) => 8080,
     };
     let path = |var: &str, default: &str| PathBuf::from(env::var(var).unwrap_or(default.into()));
-    let config = Config::new(
+    let mut config = Config::new(
         path("LIGHTDRAW_DATA", "./data"),
         path("LIGHTDRAW_DIST", "crates/client/dist"),
     );
+    if let Ok(ms) = env::var("LIGHTDRAW_GRACE_MS") {
+        let ms = ms.parse().map_err(|_| {
+            std::io::Error::other(format!("LIGHTDRAW_GRACE_MS is not a number: {ms}"))
+        })?;
+        config.grace = Duration::from_millis(ms);
+    }
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     let server = Server::start(listener, config).await?;
     tokio::signal::ctrl_c().await?;

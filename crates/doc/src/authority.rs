@@ -2,7 +2,7 @@
 //!
 //! The sequencing rules, the batch dedupe, and the persisted format are
 //! document knowledge, and the convergence test needs them without a socket.
-//! The server crate keeps the tokio task, the sockets, and the files. It calls
+//! The server crate keeps the tokio task and the sockets. It calls
 //! these methods and performs the returned `Step`.
 //!
 //! The room task owns its `Authority` exclusively, so the total order is

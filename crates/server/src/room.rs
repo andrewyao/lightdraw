@@ -1,22 +1,25 @@
-//! Rooms: one tokio task per live room, each the only owner of its
-//! `Authority` and its `Store`. Sockets talk to a room through its channel.
+//! Rooms: one tokio task per room name in use, each the only owner of its
+//! `Authority`. Sockets talk to a room through its channel.
 //!
-//! A room starts on its first join, restored from disk, and stops once its
-//! last socket leaves and its snapshot is written. An idle server holds
-//! nothing per room.
+//! A room holds a document only while a session is live. A `Seed` starts
+//! the session; a `Hello` with no session live is told it ended. After the
+//! last socket leaves, the session lasts `grace` longer so a reload or a
+//! dropped connection can come back, then the document is dropped. Nothing
+//! is written to disk. A room saved by an older server is read once, as if
+//! seeded, when a `Hello` finds no session.
 
 use std::collections::HashMap;
-use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
-use doc::{Authority, ClientId, Step, To};
+use doc::{Authority, ClientId, Start, Step, To, WireError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
-use crate::store::Store;
+use crate::legacy;
 
 /// A room name that passed `^[a-z0-9-]{1,64}$`. Safe as a directory name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -50,10 +53,11 @@ pub enum Out {
 enum Cmd {
     Join {
         conn: ConnId,
-        hello: Bytes,
+        first: Bytes,
         out: mpsc::UnboundedSender<Out>,
-        /// `Err` means the room refused this socket. A dropped reply means the
-        /// room stopped first, and the caller retries.
+        /// `Err` means the room refused this socket, after queueing any reply
+        /// on `out`. A dropped reply means the room stopped first, and the
+        /// caller retries.
         reply: oneshot::Sender<Result<(), ()>>,
     },
     Frame {
@@ -68,9 +72,10 @@ enum Cmd {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Where older servers saved rooms. Only read.
     pub data: PathBuf,
-    /// Records between snapshots while a room stays busy.
-    pub snapshot_every: usize,
+    /// How long a session outlives its last socket.
+    pub grace: Duration,
 }
 
 /// The live rooms. The lock guards only this map, never an `Authority`.
@@ -129,12 +134,13 @@ impl Rooms {
         }))
     }
 
-    /// Hands a socket's first frame to its room, starting the room if needed.
-    /// `None` means refused: a bad hello, an unreadable room, or shutdown.
+    /// Hands a socket's first frame to its room, starting the room's task if
+    /// needed. `None` means refused: a bad first frame, a session that ended,
+    /// or shutdown. A refused socket may still have frames queued on `out`.
     pub async fn join(
         &self,
         room: &RoomName,
-        hello: Bytes,
+        first: Bytes,
         out: mpsc::UnboundedSender<Out>,
     ) -> Option<Member> {
         let conn = {
@@ -147,7 +153,7 @@ impl Rooms {
             let (reply, answer) = oneshot::channel();
             let join = Cmd::Join {
                 conn,
-                hello: hello.clone(),
+                first: first.clone(),
                 out: out.clone(),
                 reply,
             };
@@ -163,8 +169,8 @@ impl Rooms {
         }
     }
 
-    /// Stops every room: closes its sockets, writes its snapshot, and waits
-    /// for its task. Later joins are refused.
+    /// Stops every room: closes its sockets and waits for its task. Later
+    /// joins are refused.
     pub async fn shutdown(&self) {
         let live: Vec<Live> = {
             let mut reg = self.0.state.lock().expect("registry lock");
@@ -179,7 +185,8 @@ impl Rooms {
         }
     }
 
-    /// Rooms with a running task.
+    /// Rooms with a running task: a live session, one in its grace period,
+    /// or one just refusing a socket.
     pub fn live_count(&self) -> usize {
         self.0.state.lock().expect("registry lock").live.len()
     }
@@ -237,88 +244,75 @@ struct Socket {
 
 struct Room {
     name: RoomName,
-    auth: Authority,
-    store: Store,
-    every: usize,
-    since_snapshot: usize,
+    /// Some while a session is live.
+    auth: Option<Authority>,
     clients: HashMap<ClientId, Socket>,
     conns: HashMap<ConnId, ClientId>,
 }
 
 async fn run(rooms: Rooms, name: RoomName, epoch: u64, mut rx: mpsc::UnboundedReceiver<Cmd>) {
     let config = &rooms.0.config;
-    let mut room = match Room::open(name.clone(), config) {
-        Ok(room) => room,
-        Err(why) => {
-            error!(room = name.as_str(), %why, "room refused: cannot restore");
-            rooms.forget(&name, epoch);
-            rx.close();
-            while let Ok(cmd) = rx.try_recv() {
-                if let Cmd::Join { reply, .. } = cmd {
-                    let _ = reply.send(Err(()));
+    let mut room = Room {
+        name: name.clone(),
+        auth: None,
+        clients: HashMap::new(),
+        conns: HashMap::new(),
+    };
+    loop {
+        let cmd = if room.clients.is_empty() {
+            let wait = if room.auth.is_some() {
+                config.grace
+            } else {
+                Duration::ZERO
+            };
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(cmd) => cmd,
+                Err(_) => {
+                    if room.auth.take().is_some() {
+                        info!(room = name.as_str(), "session ended");
+                    }
+                    if rooms.retire(&name, epoch, &rx) {
+                        return;
+                    }
+                    continue;
                 }
             }
-            return;
-        }
-    };
-    while let Some(cmd) = rx.recv().await {
-        let shutdown = matches!(cmd, Cmd::Shutdown);
-        if let Err(why) = room.handle(cmd) {
-            error!(room = name.as_str(), %why, "log append failed, dropping room");
-            room.close_all();
-            rooms.forget(&name, epoch);
-            return;
-        }
-        if shutdown {
-            room.close_all();
-            room.checkpoint();
-            return;
-        }
-        if room.clients.is_empty() {
-            room.checkpoint();
-            if rooms.retire(&name, epoch, &rx) {
-                info!(room = name.as_str(), "room idle, stopped");
+        } else {
+            rx.recv().await
+        };
+        match cmd {
+            Some(Cmd::Shutdown) | None => {
+                room.close_all();
                 return;
             }
+            Some(cmd) => room.handle(cmd, config),
         }
     }
 }
 
 impl Room {
-    fn open(name: RoomName, config: &Config) -> Result<Room, String> {
-        let (store, saved) =
-            Store::open(&config.data.join(name.as_str())).map_err(|e| e.to_string())?;
-        let auth = Authority::restore(
-            saved.snapshot.as_deref(),
-            saved.log.iter().map(Vec::as_slice),
-        )
-        .map_err(|c| format!("corrupt {c:?}"))?;
-        Ok(Room {
-            name,
-            auth,
-            store,
-            every: config.snapshot_every.max(1),
-            since_snapshot: saved.log.len(),
-            clients: HashMap::new(),
-            conns: HashMap::new(),
-        })
-    }
-
-    /// An `Err` means a log record could not be made durable. The
-    /// `Authority` is then ahead of disk and must not be used again.
-    fn handle(&mut self, cmd: Cmd) -> io::Result<()> {
+    fn handle(&mut self, cmd: Cmd, config: &Config) {
         match cmd {
             Cmd::Join {
                 conn,
-                hello,
+                first,
                 out,
                 reply,
-            } => match self.auth.connect(&hello) {
+            } => match self.connect(&first, &out, config) {
                 Err(why) => {
-                    warn!(room = self.name.as_str(), conn, ?why, "rejected hello");
+                    warn!(
+                        room = self.name.as_str(),
+                        conn,
+                        ?why,
+                        "rejected first frame"
+                    );
                     let _ = reply.send(Err(()));
                 }
-                Ok((client, step)) => {
+                Ok(None) => {
+                    info!(room = self.name.as_str(), conn, "no session, ended");
+                    let _ = reply.send(Err(()));
+                }
+                Ok(Some((client, step))) => {
                     if let Some(old) = self.clients.insert(client, Socket { conn, out }) {
                         self.conns.remove(&old.conn);
                         let _ = old.out.send(Out::Close);
@@ -331,15 +325,16 @@ impl Room {
                         client = client.get(),
                         "connect"
                     );
-                    self.perform(step)?;
+                    self.perform(step);
                 }
             },
             Cmd::Frame { conn, bytes } => {
-                let Some(&client) = self.conns.get(&conn) else {
-                    return Ok(());
+                let (Some(&client), Some(auth)) = (self.conns.get(&conn), self.auth.as_mut())
+                else {
+                    return;
                 };
-                match self.auth.receive(client, &bytes) {
-                    Ok(step) => self.perform(step)?,
+                match auth.receive(client, &bytes) {
+                    Ok(step) => self.perform(step),
                     Err(why) => {
                         warn!(
                             room = self.name.as_str(),
@@ -351,22 +346,61 @@ impl Room {
                         if let Some(s) = self.clients.get(&client) {
                             let _ = s.out.send(Out::Close);
                         }
-                        self.leave(conn)?;
+                        self.leave(conn);
                     }
                 }
             }
-            Cmd::Leave { conn } => self.leave(conn)?,
+            Cmd::Leave { conn } => self.leave(conn),
             Cmd::Shutdown => {}
         }
-        if self.since_snapshot >= self.every {
-            self.checkpoint();
-        }
-        Ok(())
     }
 
-    fn leave(&mut self, conn: ConnId) -> io::Result<()> {
+    /// Welcomes a first frame into the live session, or starts one. `None`
+    /// means no session is live and none could start; the `Ended` reply is
+    /// already queued on `out`.
+    fn connect(
+        &mut self,
+        first: &[u8],
+        out: &mpsc::UnboundedSender<Out>,
+        config: &Config,
+    ) -> Result<Option<(ClientId, Step)>, WireError> {
+        if let Some(auth) = &mut self.auth {
+            return auth.connect(first).map(Some);
+        }
+        match Authority::start(first)? {
+            Start::Seeded { room, client, step } => {
+                info!(room = self.name.as_str(), "session started from a seed");
+                self.auth = Some(*room);
+                Ok(Some((client, step)))
+            }
+            Start::Ended(ended) => match self.legacy(config) {
+                Some(mut auth) => {
+                    let joined = auth.connect(first)?;
+                    info!(
+                        room = self.name.as_str(),
+                        "session started from saved files"
+                    );
+                    self.auth = Some(auth);
+                    Ok(Some(joined))
+                }
+                None => {
+                    let _ = out.send(Out::Frame(Bytes::copy_from_slice(ended.as_bytes())));
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    fn legacy(&self, config: &Config) -> Option<Authority> {
+        legacy::restore(&config.data.join(self.name.as_str())).unwrap_or_else(|why| {
+            warn!(room = self.name.as_str(), %why, "saved room unreadable");
+            None
+        })
+    }
+
+    fn leave(&mut self, conn: ConnId) {
         let Some(client) = self.conns.remove(&conn) else {
-            return Ok(());
+            return;
         };
         self.clients.remove(&client);
         info!(
@@ -375,16 +409,14 @@ impl Room {
             client = client.get(),
             "disconnect"
         );
-        let step = self.auth.disconnect(client);
-        self.perform(step)
+        if let Some(auth) = &mut self.auth {
+            let step = auth.disconnect(client);
+            self.perform(step);
+        }
     }
 
-    /// Durable first, then send.
-    fn perform(&mut self, step: Step) -> io::Result<()> {
-        if let Some(record) = &step.log {
-            self.store.append(record.as_bytes())?;
-            self.since_snapshot += 1;
-        }
+    /// Sends what one step asks. Its log record, if any, is not kept.
+    fn perform(&self, step: Step) {
         for (to, frame) in step.send {
             let bytes = Bytes::copy_from_slice(frame.as_bytes());
             let send = |s: &Socket| {
@@ -398,21 +430,6 @@ impl Room {
                     .filter(|(id, _)| **id != c)
                     .for_each(|(_, s)| send(s)),
             }
-        }
-        Ok(())
-    }
-
-    /// A failed snapshot is logged and retried later. The log still holds
-    /// every record, so nothing is lost.
-    fn checkpoint(&mut self) {
-        if self.since_snapshot == 0 {
-            return;
-        }
-        match self.store.checkpoint(&self.auth.snapshot()) {
-            Ok(()) => {
-                self.since_snapshot = 0;
-            }
-            Err(why) => error!(room = self.name.as_str(), %why, "snapshot failed"),
         }
     }
 

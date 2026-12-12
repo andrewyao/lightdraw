@@ -30,7 +30,7 @@ async fn the_client_dist_is_served_at_the_root() {
 async fn an_edit_on_one_client_reaches_the_other() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
-    let mut a = Client::connect(server.addr()).await;
+    let mut a = Client::seed(server.addr()).await;
     let mut b = Client::connect(server.addr()).await;
 
     let page = make(&mut a, Kind::Page, NodeId::ROOT, vec![]).await;
@@ -47,7 +47,7 @@ async fn an_edit_on_one_client_reaches_the_other() {
 async fn concurrent_edits_from_both_clients_converge() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
-    let mut a = Client::connect(server.addr()).await;
+    let mut a = Client::seed(server.addr()).await;
     let mut b = Client::connect(server.addr()).await;
     let page = make(&mut a, Kind::Page, NodeId::ROOT, vec![]).await;
     let shared = make(&mut a, Kind::Shape, page, sized(0, 0, 1, 1)).await;
@@ -80,7 +80,7 @@ async fn concurrent_edits_from_both_clients_converge() {
 async fn a_cycle_closing_reparent_is_rejected_to_its_sender_only() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
-    let mut peer = Client::connect(server.addr()).await;
+    let mut peer = Client::seed(server.addr()).await;
     let mut sender = Client::connect(server.addr()).await;
     let page = make(&mut peer, Kind::Page, NodeId::ROOT, vec![]).await;
     let x = make(&mut peer, Kind::Frame, page, vec![]).await;
@@ -128,7 +128,7 @@ async fn an_invalid_room_name_is_a_400() {
 async fn a_bad_frame_closes_only_its_own_socket() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
-    let mut a = Client::connect(server.addr()).await;
+    let mut a = Client::seed(server.addr()).await;
     let mut bad = Client::connect(server.addr()).await;
     let mut text = Client::connect(server.addr()).await;
     let page = make(&mut a, Kind::Page, NodeId::ROOT, vec![]).await;

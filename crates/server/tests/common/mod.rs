@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use doc::{
-    Attr, Cell, Change, Doc, Edit, Extent, Frame, Kind, NodeId, Position, Rejected, Replica,
+    Attr, Authority, Cell, Change, Doc, Edit, Extent, Frame, Kind, NodeId, Position, Rejected,
+    Replica, To,
 };
 use futures_util::{SinkExt, StreamExt};
 use server::{Config, Server};
@@ -20,12 +21,12 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub const ROOM: &str = "test-room";
 
 pub async fn start(data: &Path) -> Server {
-    start_with(data, 1000).await
+    start_grace(data, Duration::from_secs(60)).await
 }
 
-pub async fn start_with(data: &Path, snapshot_every: usize) -> Server {
+pub async fn start_grace(data: &Path, grace: Duration) -> Server {
     let mut config = Config::new(data.to_path_buf(), data.join("no-dist"));
-    config.snapshot_every = snapshot_every;
+    config.grace = grace;
     start_config(config).await
 }
 
@@ -45,7 +46,52 @@ pub struct Client {
     pub rejected: Vec<Rejected>,
 }
 
+/// A replica of an empty document, as a browser holds before it shares.
+pub fn local_replica() -> Replica {
+    let mut room = Authority::restore(None, []).unwrap();
+    let (id, step) = room.connect(Replica::hello().as_bytes()).unwrap();
+    let (_, welcome) = step.send.iter().find(|(to, _)| *to == To::One(id)).unwrap();
+    Replica::join(welcome.as_bytes()).unwrap()
+}
+
+/// True if a `Hello` is told the session ended and its socket is closed.
+pub async fn ended(addr: SocketAddr) -> bool {
+    let mut ws = open(addr).await;
+    ws.send(binary(&Replica::hello())).await.unwrap();
+    let first = next_binary(&mut ws).await;
+    let closed = loop {
+        match ws.next().await {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break true,
+            Some(Ok(Message::Binary(_))) => break false,
+            Some(Ok(_)) => {}
+        }
+    };
+    Replica::ended(&first) && closed
+}
+
 impl Client {
+    /// Shares an empty document: starts the session if none is live.
+    pub async fn seed(addr: SocketAddr) -> Client {
+        Client::seed_from(addr, local_replica()).await
+    }
+
+    /// Shares `rep`'s document: starts the session if none is live, else
+    /// joins it.
+    pub async fn seed_from(addr: SocketAddr, mut rep: Replica) -> Client {
+        let mut ws = open(addr).await;
+        ws.send(binary(&rep.seed())).await.unwrap();
+        let welcome = next_binary(&mut ws).await;
+        let resend = rep.rejoin(&welcome).unwrap();
+        for f in &resend {
+            ws.send(binary(f)).await.unwrap();
+        }
+        Client {
+            rep,
+            ws: Some(ws),
+            rejected: Vec::new(),
+        }
+    }
+
     pub async fn connect(addr: SocketAddr) -> Client {
         let mut ws = open(addr).await;
         ws.send(binary(&Replica::hello())).await.unwrap();
