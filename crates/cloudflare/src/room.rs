@@ -1,29 +1,27 @@
-//! One lightdraw room: the Cloudflare port of `crates/server`'s
-//! room task. The object owns the room's `Authority` while any socket is
-//! open and drops it when the last one leaves.
+//! One lightdraw room: the Cloudflare port of `crates/server`'s room task.
 //!
-//! Storage is the object's SQLite. Every SQL call is synchronous, so the
-//! writes of one event commit together, and the runtime holds outgoing
-//! frames until they are durable. That keeps the server's rule of logging a
-//! record before anyone sees it.
+//! The object holds a document only while a session is live. A `Seed`
+//! starts the session; a `Hello` with no session live is told it ended.
+//! After the last socket leaves, an alarm ends the session `GRACE` later
+//! unless someone joined meanwhile. If the runtime evicts the object first,
+//! the session simply ended sooner. Nothing is written to storage. A room
+//! that older versions saved in the object's SQLite is read, as if seeded,
+//! when a `Hello` finds no session.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-use doc::{Authority, ClientId, Step, To};
+use doc::{Authority, ClientId, Start, Step, To};
 use futures::StreamExt;
 use worker::{
-    DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State, WebSocket,
-    WebSocketPair, WebsocketEvent, console_error, durable_object, wasm_bindgen_futures,
+    DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State, Storage,
+    WebSocket, WebSocketPair, WebsocketEvent, console_error, durable_object, wasm_bindgen_futures,
 };
 
-/// Log records between snapshots while a room stays busy.
-const SNAPSHOT_EVERY: usize = 1000;
-
-/// SQLite values in a Durable Object hold at most 2 MB, so a snapshot is
-/// stored in parts.
-const PART: usize = 1 << 20;
+/// How long a session outlives its last socket.
+const GRACE: Duration = Duration::from_secs(60);
 
 pub fn valid(name: &str) -> bool {
     (1..=64).contains(&name.len())
@@ -32,7 +30,7 @@ pub fn valid(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-#[durable_object(fetch)]
+#[durable_object(alarm)]
 pub struct Room {
     shared: Rc<Shared>,
 }
@@ -45,10 +43,11 @@ impl std::fmt::Debug for Room {
 
 impl DurableObject for Room {
     fn new(state: State, _env: Env) -> Self {
-        let sql = state.storage().sql();
+        let storage = state.storage();
         Room {
             shared: Rc::new(Shared {
-                sql,
+                sql: storage.sql(),
+                storage,
                 live: RefCell::new(None),
                 next_conn: Cell::new(0),
             }),
@@ -68,6 +67,16 @@ impl DurableObject for Room {
         wasm_bindgen_futures::spawn_local(serve(self.shared.clone(), pair.server));
         Response::from_websocket(pair.client)
     }
+
+    /// The grace period after the last socket left is over. A join since
+    /// then keeps the session.
+    async fn alarm(&self) -> Result<Response> {
+        let mut slot = self.shared.live.borrow_mut();
+        if slot.as_ref().is_some_and(|l| l.clients.is_empty()) {
+            *slot = None;
+        }
+        Response::empty()
+    }
 }
 
 /// Identifies one socket. A resumed `ClientId` can move to a new socket, so
@@ -75,6 +84,7 @@ impl DurableObject for Room {
 type ConnId = u64;
 
 struct Shared {
+    storage: Storage,
     sql: SqlStorage,
     live: RefCell<Option<Live>>,
     next_conn: Cell<ConnId>,
@@ -82,22 +92,21 @@ struct Shared {
 
 struct Live {
     auth: Authority,
-    since_snapshot: usize,
     clients: HashMap<ClientId, (ConnId, WebSocket)>,
     conns: HashMap<ConnId, ClientId>,
 }
 
-/// Pumps one socket. Its first binary frame is the hello. A text frame or a
-/// protocol error closes this socket only.
+/// Pumps one socket. Its first binary frame is a hello or a seed. A text
+/// frame or a protocol error closes this socket only.
 async fn serve(shared: Rc<Shared>, ws: WebSocket) {
     let conn = shared.next_conn.get() + 1;
     shared.next_conn.set(conn);
     let Ok(mut events) = ws.events() else { return };
-    let hello = match events.next().await {
+    let first = match events.next().await {
         Some(Ok(WebsocketEvent::Message(m))) => m.bytes(),
         _ => None,
     };
-    let joined = hello.is_some_and(|h| shared.join(conn, &h, &ws));
+    let joined = first.is_some_and(|f| shared.join(conn, &f, &ws));
     if joined {
         while let Some(Ok(WebsocketEvent::Message(m))) = events.next().await {
             match m.bytes() {
@@ -105,25 +114,43 @@ async fn serve(shared: Rc<Shared>, ws: WebSocket) {
                 _ => break,
             }
         }
-        shared.leave(conn);
+        if shared.leave(conn)
+            && let Err(why) = shared.storage.set_alarm(GRACE).await
+        {
+            console_error!("grace alarm failed, ending the session now: {why}");
+            shared.live.borrow_mut().take();
+        }
     }
     let _ = ws.close(Some(1000), None::<&str>);
 }
 
 impl Shared {
-    fn join(&self, conn: ConnId, hello: &[u8], ws: &WebSocket) -> bool {
+    /// False once this socket should close. A `Hello` with no session live
+    /// is sent `Ended` first.
+    fn join(&self, conn: ConnId, first: &[u8], ws: &WebSocket) -> bool {
         let mut slot = self.live.borrow_mut();
-        if slot.is_none() {
-            match self.restore() {
-                Ok(live) => *slot = Some(live),
-                Err(why) => {
-                    console_error!("room refused, cannot restore: {why}");
-                    return false;
+        let joined = match slot.as_mut() {
+            Some(live) => live.auth.connect(first).ok(),
+            None => match Authority::start(first) {
+                Err(_) => None,
+                Ok(Start::Seeded { room, client, step }) => {
+                    *slot = Some(Live::new(*room));
+                    Some((client, step))
                 }
-            }
-        }
-        let live = slot.as_mut().expect("restored above");
-        let Ok((client, step)) = live.auth.connect(hello) else {
+                Ok(Start::Ended(ended)) => match self.legacy() {
+                    Some(mut auth) => {
+                        let joined = auth.connect(first).ok();
+                        *slot = Some(Live::new(auth));
+                        joined
+                    }
+                    None => {
+                        let _ = ws.send_with_bytes(ended.as_bytes());
+                        None
+                    }
+                },
+            },
+        };
+        let (Some((client, step)), Some(live)) = (joined, slot.as_mut()) else {
             return false;
         };
         if let Some((old, old_ws)) = live.clients.insert(client, (conn, ws.clone())) {
@@ -131,7 +158,8 @@ impl Shared {
             let _ = old_ws.close(Some(1000), Some("replaced"));
         }
         live.conns.insert(conn, client);
-        self.settle(&mut slot, step)
+        live.perform(step);
+        true
     }
 
     /// False once this socket should close.
@@ -144,117 +172,55 @@ impl Shared {
             return true;
         };
         match live.auth.receive(client, bytes) {
-            Ok(step) => self.settle(&mut slot, step),
+            Ok(step) => {
+                live.perform(step);
+                true
+            }
             Err(_) => false,
         }
     }
 
-    fn leave(&self, conn: ConnId) {
+    /// True when the session has no sockets left.
+    fn leave(&self, conn: ConnId) -> bool {
         let mut slot = self.live.borrow_mut();
-        let Some(live) = slot.as_mut() else { return };
+        let Some(live) = slot.as_mut() else {
+            return false;
+        };
         let Some(client) = live.conns.remove(&conn) else {
-            return;
+            return false;
         };
         live.clients.remove(&client);
         let step = live.auth.disconnect(client);
-        if !self.settle(&mut slot, step) {
-            return;
-        }
-        let live = slot.as_mut().expect("settle keeps a healthy room");
-        if live.clients.is_empty() {
-            self.checkpoint(live);
-            *slot = None;
-        }
+        live.perform(step);
+        live.clients.is_empty()
     }
 
-    /// Logs, sends, and snapshots when due. A log write that fails leaves
-    /// the `Authority` ahead of storage, so the room closes every socket and
-    /// restores from storage on the next join.
-    fn settle(&self, slot: &mut Option<Live>, step: Step) -> bool {
-        let live = slot.as_mut().expect("a live room");
-        if let Some(record) = &step.log {
-            let written = self.sql.exec(
-                "INSERT INTO log (rec) VALUES (?)",
-                vec![SqlStorageValue::Blob(record.as_bytes().to_vec())],
-            );
-            if let Err(why) = written {
-                console_error!("log append failed, dropping room: {why}");
-                for (_, ws) in live.clients.values() {
-                    let _ = ws.close(Some(1011), Some("storage failed"));
-                }
-                *slot = None;
-                return false;
+    /// The room older versions saved here, if any. Unreadable means none.
+    fn legacy(&self) -> Option<Authority> {
+        let read = || -> Result<Option<Authority>> {
+            let tables = self.blobs(
+                "SELECT CAST(name AS BLOB) FROM sqlite_master WHERE type = 'table' AND name IN ('log', 'part', 'snapshot')",
+            )?;
+            if tables.len() < 3 {
+                return Ok(None);
             }
-            live.since_snapshot += 1;
-        }
-        for (to, frame) in step.send {
-            let bytes = frame.as_bytes();
-            let send = |ws: &WebSocket| {
-                let _ = ws.send_with_bytes(bytes);
-            };
-            match to {
-                To::One(c) => live
-                    .clients
-                    .get(&c)
-                    .into_iter()
-                    .for_each(|(_, ws)| send(ws)),
-                To::AllExcept(c) => live
-                    .clients
-                    .iter()
-                    .filter(|(id, _)| **id != c)
-                    .for_each(|(_, (_, ws))| send(ws)),
+            let snapshot = self
+                .blobs(
+                    "SELECT bytes FROM part WHERE gen = (SELECT MAX(gen) FROM snapshot) ORDER BY i",
+                )?
+                .concat();
+            let log = self.blobs("SELECT rec FROM log ORDER BY seq")?;
+            if snapshot.is_empty() && log.is_empty() {
+                return Ok(None);
             }
-        }
-        if live.since_snapshot >= SNAPSHOT_EVERY {
-            self.checkpoint(live);
-        }
-        true
-    }
-
-    fn restore(&self) -> Result<Live> {
-        self.sql.exec(
-            "CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, rec BLOB NOT NULL)",
-            None,
-        )?;
-        self.sql.exec(
-            "CREATE TABLE IF NOT EXISTS part (gen INTEGER NOT NULL, i INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (gen, i))",
-            None,
-        )?;
-        self.sql.exec(
-            "CREATE TABLE IF NOT EXISTS snapshot (gen INTEGER PRIMARY KEY)",
-            None,
-        )?;
-        let snapshot = match self.latest()? {
-            Some(generation) => Some(
-                self.blobs(&format!(
-                    "SELECT bytes FROM part WHERE gen = {generation} ORDER BY i"
-                ))?
-                .concat(),
-            ),
-            None => None,
+            let snapshot = (!snapshot.is_empty()).then_some(snapshot);
+            Authority::restore(snapshot.as_deref(), log.iter().map(Vec::as_slice))
+                .map(Some)
+                .map_err(|c| worker::Error::RustError(format!("corrupt {c:?}")))
         };
-        let log = self.blobs("SELECT rec FROM log ORDER BY seq")?;
-        let auth = Authority::restore(snapshot.as_deref(), log.iter().map(Vec::as_slice))
-            .map_err(|c| worker::Error::RustError(format!("corrupt {c:?}")))?;
-        Ok(Live {
-            auth,
-            since_snapshot: log.len(),
-            clients: HashMap::new(),
-            conns: HashMap::new(),
-        })
-    }
-
-    /// The newest snapshot generation whose parts are all written.
-    fn latest(&self) -> Result<Option<i64>> {
-        let row = self
-            .sql
-            .exec("SELECT MAX(gen) FROM snapshot", None)?
-            .raw()
-            .next()
-            .transpose()?;
-        Ok(match row.as_deref() {
-            Some([SqlStorageValue::Integer(g)]) => Some(*g),
-            _ => None,
+        read().unwrap_or_else(|why| {
+            console_error!("saved room unreadable: {why}");
+            None
         })
     }
 
@@ -269,46 +235,36 @@ impl Shared {
             })
             .collect()
     }
+}
 
-    /// Writes a new snapshot generation, marks it complete, then drops older
-    /// generations and the log it covers. A failure at any step leaves the
-    /// previous complete snapshot and every log record, so it is logged and
-    /// retried later.
-    fn checkpoint(&self, live: &mut Live) {
-        if live.since_snapshot == 0 {
-            return;
+impl Live {
+    fn new(auth: Authority) -> Live {
+        Live {
+            auth,
+            clients: HashMap::new(),
+            conns: HashMap::new(),
         }
-        let snapshot = live.auth.snapshot();
-        let write = || -> Result<()> {
-            let generation = self.latest()?.unwrap_or(0) + 1;
-            self.sql
-                .exec(&format!("DELETE FROM part WHERE gen >= {generation}"), None)?;
-            for (i, bytes) in snapshot.chunks(PART).enumerate() {
-                self.sql.exec(
-                    "INSERT INTO part (gen, i, bytes) VALUES (?, ?, ?)",
-                    vec![
-                        SqlStorageValue::Integer(generation),
-                        SqlStorageValue::Integer(i as i64),
-                        SqlStorageValue::Blob(bytes.to_vec()),
-                    ],
-                )?;
+    }
+
+    /// Sends what one step asks. Its log record, if any, is not kept.
+    fn perform(&self, step: Step) {
+        for (to, frame) in step.send {
+            let bytes = frame.as_bytes();
+            let send = |ws: &WebSocket| {
+                let _ = ws.send_with_bytes(bytes);
+            };
+            match to {
+                To::One(c) => self
+                    .clients
+                    .get(&c)
+                    .into_iter()
+                    .for_each(|(_, ws)| send(ws)),
+                To::AllExcept(c) => self
+                    .clients
+                    .iter()
+                    .filter(|(id, _)| **id != c)
+                    .for_each(|(_, (_, ws))| send(ws)),
             }
-            self.sql.exec(
-                &format!("INSERT INTO snapshot (gen) VALUES ({generation})"),
-                None,
-            )?;
-            self.sql.exec(
-                &format!("DELETE FROM snapshot WHERE gen < {generation}"),
-                None,
-            )?;
-            self.sql
-                .exec(&format!("DELETE FROM part WHERE gen < {generation}"), None)?;
-            self.sql.exec("DELETE FROM log", None)?;
-            Ok(())
-        };
-        match write() {
-            Ok(()) => live.since_snapshot = 0,
-            Err(why) => console_error!("snapshot failed: {why}"),
         }
     }
 }
