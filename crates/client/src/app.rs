@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use client::camera::{Layout, view_label};
 use client::components;
-use client::documents::{self, Documents, Entry, Home};
+use client::documents::{self, Documents, Entry, Home, Remembered};
 use client::elevation::Lift;
 use client::interaction::{Button, Event, Key, Mode, Tool};
 use client::look::{self, FIELDS};
@@ -18,7 +18,7 @@ use leptos::task::spawn_local;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DragEvent, Element, KeyboardEvent, PointerEvent, WheelEvent};
 
-use crate::collab::Share;
+use crate::collab::Invite;
 use crate::debug;
 use crate::editor::{self, Editor, Shared, Ui, available, sync};
 
@@ -213,7 +213,8 @@ pub fn Root() -> impl IntoView {
                 .get(&id)
                 .map_or_else(|| id.clone(), |e| e.label().to_owned());
             let home = docs.home(&id);
-            view! { <App id label home/> }.into_any()
+            let remembered = docs.remembered(&id);
+            view! { <App id label home remembered/> }.into_any()
         }
     }
 }
@@ -373,9 +374,9 @@ fn DocumentName(id: String, label: String) -> impl IntoView {
 }
 
 #[component]
-fn App(id: String, label: String, home: Home) -> impl IntoView {
+fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl IntoView {
     let ui = Ui::new(editor::load_look());
-    let sh: Shared = Rc::new(RefCell::new(Editor::new(ui, id.clone(), home)));
+    let sh: Shared = Rc::new(RefCell::new(Editor::new(ui, id.clone(), home, remembered)));
     let sv: Sv = StoredValue::new_local(sh);
     let canvas = NodeRef::<html::Canvas>::new();
     let overlay = NodeRef::<html::Div>::new();
@@ -433,14 +434,25 @@ fn App(id: String, label: String, home: Home) -> impl IntoView {
             sv.with_value(|sh| editor::save(sh, None));
         }
     });
+    // A page kept in the back-forward cache would hold its socket open, and
+    // a doorbell nobody can answer stalls everyone who rings it.
     let leaving = window_event_listener_untyped("pagehide", move |_| {
-        sv.with_value(|sh| editor::save(sh, None));
+        sv.with_value(|sh| {
+            editor::save(sh, None);
+            editor::hang_up(sh);
+        });
+    });
+    let back = window_event_listener(ev::pageshow, move |e| {
+        if e.persisted() {
+            sv.with_value(editor::resume);
+        }
     });
     on_cleanup(move || {
         keys.remove();
         keys_up.remove();
         hidden.remove();
         leaving.remove();
+        back.remove();
     });
 
     Effect::new(move |_| editor::save_look(&ui.holo.get()));
@@ -520,24 +532,24 @@ fn App(id: String, label: String, home: Home) -> impl IntoView {
                     <DocumentName id=id.clone() label/>
                     " "
                     <span data-testid="status">{move || ui.status.get()}</span>
-                    {move || match ui.share.get() {
-                        Some(Share::Start) => view! {
+                    {move || match ui.invite.get() {
+                        Some(Invite::Start) => view! {
                             <button
-                                data-testid="share"
-                                title="Start a session from this copy and copy its link"
-                                on:click=move |_| sv.with_value(editor::share)
+                                data-testid="invite"
+                                title="Copy this document's link; when someone opens it, edit together"
+                                on:click=move |_| sv.with_value(editor::invite)
                             >
-                                "Share"
+                                "Invite"
                             </button>
                         }
                         .into_any(),
-                        Some(Share::Stop) => view! {
+                        Some(Invite::Stop) => view! {
                             <button
-                                data-testid="stop-sharing"
-                                title="Leave the session and keep editing this copy alone"
-                                on:click=move |_| sv.with_value(editor::stop_sharing)
+                                data-testid="stop-inviting"
+                                title="Stop letting people in and keep editing this copy alone"
+                                on:click=move |_| sv.with_value(editor::stop_inviting)
                             >
-                                "Stop sharing"
+                                "Stop inviting"
                             </button>
                         }
                         .into_any(),

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use client::camera::{Cameras, Layout, Sight};
 use client::components::{self, Source};
-use client::documents::{self, Documents, Home};
+use client::documents::{self, Documents, Home, Remembered};
 use client::elevation::{self, Lift};
 use client::floors::Floors;
 use client::history::History;
@@ -28,7 +28,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use web_sys::{Element, HtmlCanvasElement};
 
-use crate::collab::{self, Collab, Got, Hosted, Share, Socket};
+use crate::collab::{self, Collab, Got, Invite, Socket};
 use crate::store::Store;
 
 pub type Shared = Rc<RefCell<Editor>>;
@@ -78,8 +78,8 @@ pub struct Ui {
     pub holo: RwSignal<HoloParams>,
     pub lab: RwSignal<bool>,
     pub library: RwSignal<bool>,
-    /// The share control to show, if any.
-    pub share: RwSignal<Option<Share>>,
+    /// The invite control to show, if any.
+    pub invite: RwSignal<Option<Invite>>,
 }
 
 impl Ui {
@@ -101,7 +101,7 @@ impl Ui {
             holo: RwSignal::new(holo),
             lab: RwSignal::new(false),
             library: RwSignal::new(false),
-            share: RwSignal::new(None),
+            invite: RwSignal::new(None),
         }
     }
 }
@@ -151,17 +151,19 @@ pub struct Editor {
     perf_at: f64,
     rev: u64,
     empty: Doc,
+    /// What the document list last recorded for this copy.
+    remembered: Option<Remembered>,
 }
 
 impl Editor {
-    pub fn new(ui: Ui, room: String, home: Home) -> Editor {
+    pub fn new(ui: Ui, room: String, home: Home, remembered: Remembered) -> Editor {
         let cams = Cameras::new(Camera {
             target: DVec3::new(4.0, 4.0, 0.0),
             ..Camera::default()
         });
         Editor {
             ui,
-            collab: Collab::new(room, home),
+            collab: Collab::new(room, home, remembered),
             page: None,
             scene: Scene::default(),
             cams,
@@ -190,6 +192,7 @@ impl Editor {
             perf_at: 0.0,
             rev: 0,
             empty: Doc::default(),
+            remembered: Some(remembered),
         }
     }
 
@@ -388,22 +391,27 @@ impl Editor {
     }
 
     /// This document's stored copy, or why it could not be read.
-    fn hosted(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) -> Hosted {
-        let hosted = self.collab.host(loaded);
-        if let Hosted::Welcome = hosted {
+    fn hosted(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) {
+        if self.collab.host(loaded) {
             self.welcomed();
         }
-        hosted
     }
 
     /// One server frame. False when the socket must be dropped.
     fn on_frame(&mut self, bytes: &[u8]) -> bool {
         match self.collab.receive(bytes) {
-            Ok(Got::Welcome) => {
+            Ok(Got::Welcome { aside }) => {
+                if let Some(bytes) = aside {
+                    self.keep_aside(&bytes);
+                }
                 self.welcomed();
                 true
             }
-            Ok(Got::Reseed) => true,
+            Ok(Got::Alone | Got::TakeOver) => {
+                self.welcomed();
+                true
+            }
+            Ok(Got::Quiet) => true,
             Ok(Got::Ended) => {
                 self.cleared();
                 true
@@ -421,6 +429,26 @@ impl Editor {
                 false
             }
         }
+    }
+
+    /// Saves `bytes`, this copy as it was before a room replaced it, as a
+    /// new document named "<name> (your version)".
+    fn keep_aside(&self, bytes: &[u8]) {
+        let id = random_id();
+        let Some(write) = self.collab.keep_aside(&id, bytes) else {
+            return;
+        };
+        let mut docs = load_documents();
+        let name = docs
+            .get(&self.collab.room)
+            .map_or_else(|| self.collab.room.clone(), |e| e.label().to_owned());
+        docs.create(&id, &format!("{name} (your version)"), js_sys::Date::now());
+        save_documents(&docs);
+        spawn_local(async move {
+            if let Err(e) = write.await {
+                leptos::logging::warn!("could not keep your version: {e:?}");
+            }
+        });
     }
 
     /// Pane-local device pixels for a wheel at `client` (CSS pixels).
@@ -923,7 +951,7 @@ pub fn sync(sh: &Shared) {
         };
         (
             ed.ui,
-            (status, ed.collab.share()),
+            (status, ed.collab.invite()),
             peers,
             ed.rev,
             ed.tool,
@@ -942,7 +970,7 @@ pub fn sync(sh: &Shared) {
         )
     };
     set(ui.status, status.0);
-    set(ui.share, status.1);
+    set(ui.invite, status.1);
     set(ui.peers, peers);
     set(ui.rev, rev);
     set(ui.tool, tool);
@@ -953,6 +981,20 @@ pub fn sync(sh: &Shared) {
     set(ui.flat, flat);
     set(ui.style, styled);
     set(ui.elevation, height);
+    remember(sh);
+}
+
+/// Records what this copy is doing in the document list when it changed.
+fn remember(sh: &Shared) {
+    let mut ed = sh.borrow_mut();
+    let now = ed.collab.remembered();
+    if now.is_none() || now == ed.remembered {
+        return;
+    }
+    ed.remembered = now;
+    let mut docs = load_documents();
+    docs.remember(&ed.collab.room, now.unwrap_or_default());
+    save_documents(&docs);
 }
 
 /// Opens the document where it lives: this browser's copy, or the server's
@@ -965,23 +1007,23 @@ pub fn open(sh: &Shared) {
     }
 }
 
+/// Reads this browser's copy and hosts it, then connects if the link
+/// wants a socket and writes the copy at once.
 fn host(sh: &Shared) {
     let sh = sh.clone();
     spawn_local(async move {
         let id = sh.borrow().collab.room.clone();
         let loaded = load(&id).await;
-        let hosted = sh.borrow_mut().hosted(loaded);
-        if let Hosted::Connect = hosted {
-            connect(&sh);
-        }
+        sh.borrow_mut().hosted(loaded);
+        connect(&sh);
+        save(&sh, None);
         sync(&sh);
     });
 }
 
-/// Shares this browser's copy: seeds the server's session and copies the
-/// page's link for guests.
-pub fn share(sh: &Shared) {
-    if !sh.borrow_mut().collab.start_sharing() {
+/// Opens the doorbell and copies the page's link for a guest.
+pub fn invite(sh: &Shared) {
+    if !sh.borrow_mut().collab.start_inviting() {
         return;
     }
     if let Some(w) = web_sys::window()
@@ -993,9 +1035,10 @@ pub fn share(sh: &Shared) {
     sync(sh);
 }
 
-/// Leaves the session and hosts the copy in this tab again.
-pub fn stop_sharing(sh: &Shared) {
-    let rebuilt = sh.borrow_mut().collab.stop_sharing();
+/// Closes the doorbell. In a room, leaves it and hosts the copy in this
+/// tab again.
+pub fn stop_inviting(sh: &Shared) {
+    let rebuilt = sh.borrow_mut().collab.stop_inviting();
     if rebuilt {
         sh.borrow_mut().welcomed();
     }
@@ -1040,6 +1083,17 @@ pub fn save(sh: &Shared, at: Option<f64>) {
     });
 }
 
+/// Closes the socket without reopening it, as the page leaves.
+pub fn hang_up(sh: &Shared) {
+    sh.borrow_mut().collab.hang_up();
+    sync(sh);
+}
+
+/// Reopens the socket for a page restored from the back-forward cache.
+pub fn resume(sh: &Shared) {
+    connect(sh);
+}
+
 /// Opens a socket to the room and keeps reopening it with backoff while the
 /// link wants one.
 fn connect(sh: &Shared) {
@@ -1061,6 +1115,10 @@ fn connect(sh: &Shared) {
                 let ok = sh.borrow_mut().on_frame(&bytes);
                 if !ok {
                     lost(&sh);
+                }
+                // A guest left alone keeps the document from here on.
+                if sh.borrow().collab.loading() {
+                    host(&sh);
                 }
                 sync(&sh);
             }

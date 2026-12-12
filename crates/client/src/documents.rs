@@ -15,20 +15,34 @@ pub struct Entry {
     /// server documents.
     #[serde(default)]
     pub home: Home,
+    /// What this browser's copy was doing when last seen, so reopening
+    /// resumes it.
+    #[serde(default)]
+    pub remembered: Remembered,
+}
+
+/// The parts of a browser copy's state that outlive the tab.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remembered {
+    /// The holder invited: a tab that opens the copy listens for guests.
+    pub inviting: bool,
+    /// The copy was edited while no room was live. Joining a room it did
+    /// not seed first keeps it aside as a new document.
+    pub edited_alone: bool,
 }
 
 /// Where a document's contents live, as far as this browser knows.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Home {
     /// This browser holds a copy in IndexedDB. It opens with no server, and
-    /// this browser may share it.
+    /// this browser may invite others to it.
     Browser,
     /// Listed before documents could live in the browser: the server held
     /// it. On its next session this browser starts keeping a copy.
     #[default]
     Server,
-    /// Opened from a link. This browser keeps nothing; it joins the
-    /// holder's session while one is live.
+    /// Opened from a link. This browser keeps nothing while others are in
+    /// the room; left alone, it keeps a copy and becomes `Browser`.
     Guest,
 }
 
@@ -75,6 +89,7 @@ impl Documents {
                 name: String::new(),
                 opened: now,
                 home: Home::Guest,
+                remembered: Remembered::default(),
             }),
         }
     }
@@ -94,7 +109,20 @@ impl Documents {
             name: name.trim().into(),
             opened: now,
             home: Home::Browser,
+            remembered: Remembered::default(),
         });
+    }
+
+    /// What `id`'s copy was doing when last seen. Nothing for an unlisted id.
+    pub fn remembered(&self, id: &str) -> Remembered {
+        self.get(id)
+            .map_or_else(Remembered::default, |e| e.remembered)
+    }
+
+    pub fn remember(&mut self, id: &str, r: Remembered) {
+        if let Some(e) = self.0.iter_mut().find(|e| e.id == id) {
+            e.remembered = r;
+        }
     }
 
     pub fn rename(&mut self, id: &str, name: &str) {
@@ -194,6 +222,20 @@ mod tests {
         assert_eq!(d.home("old"), Home::Browser);
         assert_eq!(d.get("unlisted"), None);
         assert_eq!(Documents::from_ron(&d.to_ron()).home("old"), Home::Browser);
+    }
+
+    #[test]
+    fn what_a_copy_was_doing_survives_the_round_trip() {
+        let mut d = Documents::from_ron(r#"([(id:"old",name:"",opened:1.0,home:Browser)])"#);
+        assert_eq!(d.remembered("old"), Remembered::default());
+        let r = Remembered {
+            inviting: true,
+            edited_alone: true,
+        };
+        d.remember("old", r);
+        d.remember("unlisted", r);
+        assert_eq!(Documents::from_ron(&d.to_ron()).remembered("old"), r);
+        assert_eq!(d.get("unlisted"), None);
     }
 
     #[test]
