@@ -2,7 +2,7 @@
 //! `doc::Authority` with the frames a server would relay, so the one
 //! `Replica` is built and acked exactly as it would be online.
 
-use doc::{Authority, Change, Corrupt, Edit, Reject, Replica, To};
+use doc::{Authority, Change, Corrupt, Edit, Frame, Reject, Replica, Start, To};
 
 #[derive(Debug)]
 pub struct LocalRoom {
@@ -33,26 +33,57 @@ impl LocalRoom {
         Replica::join(welcome.1.as_bytes()).expect("the room's own Welcome")
     }
 
+    /// Hosts `replica`'s document, as it stands, in a new room that keeps
+    /// the replica's id. Batches the replica still has queued are settled
+    /// here; any the room rejects are rolled back in the replica.
+    pub fn adopt(replica: &mut Replica) -> LocalRoom {
+        let seed = replica.seed();
+        let Ok(Start::Seeded { room, client, step }) = Authority::start(seed.as_bytes()) else {
+            unreachable!("a replica's own seed starts a room");
+        };
+        let mut room = LocalRoom { authority: *room };
+        let welcome = step
+            .send
+            .into_iter()
+            .find(|(to, _)| *to == To::One(client))
+            .expect("start welcomes the seeding client");
+        let resend = replica
+            .rejoin(welcome.1.as_bytes())
+            .expect("the room's own Welcome");
+        for frame in resend {
+            room.settle(replica, &frame);
+        }
+        room
+    }
+
     /// Applies `changes` to the replica and settles them in the room at once.
     /// `Ok` means the room committed them and the snapshot is stale. On `Err`
     /// neither the replica's view nor the room changed.
     pub fn edit(&mut self, replica: &mut Replica, changes: Vec<Change>) -> Result<Edit, Reject> {
         let edit = replica.edit(changes)?;
+        match self.settle(replica, &edit.send) {
+            Some(why) => Err(why),
+            None => Ok(edit),
+        }
+    }
+
+    /// Hands one of the replica's Submits to the room and its reply back.
+    /// Some is why the room rejected it.
+    fn settle(&mut self, replica: &mut Replica, submit: &Frame) -> Option<Reject> {
         let me = replica.client();
         let step = self
             .authority
-            .receive(me, edit.send.as_bytes())
+            .receive(me, submit.as_bytes())
             .expect("the replica's own Submit");
         // Frames for other clients go nowhere: this room has one.
+        let mut rejected = None;
         for (_, frame) in step.send.iter().filter(|(to, _)| *to == To::One(me)) {
             let update = replica
                 .receive(frame.as_bytes())
                 .expect("the room's own reply");
-            if let Some(r) = update.rejected {
-                return Err(r.why);
-            }
+            rejected = rejected.or(update.rejected.map(|r| r.why));
         }
-        Ok(edit)
+        rejected
     }
 
     /// Bytes `restore` accepts.
@@ -111,6 +142,35 @@ mod tests {
         assert!(!rep2.doc().is_live(fresh), "new ids cannot collide");
         add_page(&mut again, &mut rep2);
         assert_eq!(rep2.unsettled(), 0);
+    }
+
+    #[test]
+    fn adopting_a_replica_keeps_its_id_and_settles_what_it_queued() {
+        let mut room = LocalRoom::restore(None).expect("empty room");
+        let mut rep = room.join();
+        let page = add_page(&mut room, &mut rep);
+        // An edit made while shared and never acked, as when a socket drops.
+        let shape = rep.new_id();
+        let place = rep.doc().slot(page, Position::Last);
+        rep.edit(vec![
+            Change::kind(shape, Kind::Shape),
+            Change::place(shape, place),
+        ])
+        .expect("valid");
+        let me = rep.client();
+        assert_eq!(rep.unsettled(), 1);
+
+        let mut adopted = LocalRoom::adopt(&mut rep);
+        assert_eq!(rep.client(), me);
+        assert_eq!(
+            rep.unsettled(),
+            0,
+            "the queued batch settled in the new room"
+        );
+        assert!(rep.doc().is_live(page) && rep.doc().is_live(shape));
+        add_page(&mut adopted, &mut rep);
+        let again = LocalRoom::restore(Some(&adopted.snapshot())).expect("own snapshot");
+        assert!(again.authority.doc().is_live(shape));
     }
 
     #[test]

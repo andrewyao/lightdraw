@@ -17,14 +17,19 @@ pub struct Entry {
     pub home: Home,
 }
 
-/// Where a document's contents live.
+/// Where a document's contents live, as far as this browser knows.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Home {
-    /// In this browser's IndexedDB. No server is involved.
+    /// This browser holds a copy in IndexedDB. It opens with no server, and
+    /// this browser may share it.
     Browser,
-    /// On the server, synced over the room's socket.
+    /// Listed before documents could live in the browser: the server held
+    /// it. On its next session this browser starts keeping a copy.
     #[default]
     Server,
+    /// Opened from a link. This browser keeps nothing; it joins the
+    /// holder's session while one is live.
+    Guest,
 }
 
 impl Entry {
@@ -55,13 +60,12 @@ impl Documents {
         self.0.iter().find(|e| e.id == id)
     }
 
-    /// Where `id` lives. An id this browser has not seen came from a link,
-    /// so it lives on the server.
+    /// Where `id` lives. An id this browser has not seen came from a link.
     pub fn home(&self, id: &str) -> Home {
-        self.get(id).map_or(Home::Server, |e| e.home)
+        self.get(id).map_or(Home::Guest, |e| e.home)
     }
 
-    /// Marks `id` opened at `now`, adding it unnamed as a server document if
+    /// Marks `id` opened at `now`, adding it unnamed as a guest document if
     /// it is new.
     pub fn open(&mut self, id: &str, now: f64) {
         match self.0.iter_mut().find(|e| e.id == id) {
@@ -70,8 +74,15 @@ impl Documents {
                 id: id.into(),
                 name: String::new(),
                 opened: now,
-                home: Home::Server,
+                home: Home::Guest,
             }),
+        }
+    }
+
+    /// Records that this browser now holds a copy of `id`.
+    pub fn keep(&mut self, id: &str) {
+        if let Some(e) = self.0.iter_mut().find(|e| e.id == id) {
+            e.home = Home::Browser;
         }
     }
 
@@ -163,15 +174,26 @@ mod tests {
     }
 
     #[test]
-    fn created_documents_live_in_the_browser_and_others_on_the_server() {
+    fn created_documents_live_in_the_browser_and_linked_ones_are_guests() {
         let mut d = Documents::default();
         d.create("a", "Plan", 1.0);
         d.open("b", 2.0);
         assert_eq!(d.home("a"), Home::Browser);
-        assert_eq!(d.home("b"), Home::Server);
-        assert_eq!(d.home("never-seen"), Home::Server);
+        assert_eq!(d.home("b"), Home::Guest);
+        assert_eq!(d.home("never-seen"), Home::Guest);
         d.open("a", 3.0);
         assert_eq!(d.home("a"), Home::Browser);
+    }
+
+    #[test]
+    fn keeping_a_copy_makes_a_listed_document_a_browser_document() {
+        let mut d = Documents::from_ron(r#"([(id:"old",name:"",opened:1.0)])"#);
+        assert_eq!(d.home("old"), Home::Server);
+        d.keep("old");
+        d.keep("unlisted");
+        assert_eq!(d.home("old"), Home::Browser);
+        assert_eq!(d.get("unlisted"), None);
+        assert_eq!(Documents::from_ron(&d.to_ron()).home("old"), Home::Browser);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use web_sys::{Element, HtmlCanvasElement};
 
-use crate::collab::{self, Collab, Got, Socket};
+use crate::collab::{self, Collab, Got, Hosted, Share, Socket};
 use crate::store::Store;
 
 pub type Shared = Rc<RefCell<Editor>>;
@@ -75,6 +75,8 @@ pub struct Ui {
     pub holo: RwSignal<HoloParams>,
     pub lab: RwSignal<bool>,
     pub library: RwSignal<bool>,
+    /// The share control to show, if any.
+    pub share: RwSignal<Option<Share>>,
 }
 
 impl Ui {
@@ -95,6 +97,7 @@ impl Ui {
             holo: RwSignal::new(holo),
             lab: RwSignal::new(false),
             library: RwSignal::new(false),
+            share: RwSignal::new(None),
         }
     }
 }
@@ -363,11 +366,24 @@ impl Editor {
         self.sent = None;
     }
 
-    /// A browser document's stored snapshot, or why it could not be read.
-    fn hosted(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) {
-        if self.collab.host(loaded) {
+    /// The replica is gone: the session ended. Show nothing.
+    fn cleared(&mut self) {
+        self.scene = Scene::default();
+        self.page = None;
+        self.state = State::default();
+        self.history = History::default();
+        self.hover = None;
+        self.sent = None;
+        self.rev += 1;
+    }
+
+    /// This document's stored copy, or why it could not be read.
+    fn hosted(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) -> Hosted {
+        let hosted = self.collab.host(loaded);
+        if let Hosted::Welcome = hosted {
             self.welcomed();
         }
+        hosted
     }
 
     /// One server frame. False when the socket must be dropped.
@@ -375,6 +391,11 @@ impl Editor {
         match self.collab.receive(bytes) {
             Ok(Got::Welcome) => {
                 self.welcomed();
+                true
+            }
+            Ok(Got::Reseed) => true,
+            Ok(Got::Ended) => {
+                self.cleared();
                 true
             }
             Ok(Got::Update(u)) => {
@@ -878,7 +899,7 @@ pub fn sync(sh: &Shared) {
         };
         (
             ed.ui,
-            status,
+            (status, ed.collab.share()),
             peers,
             ed.rev,
             ed.tool,
@@ -896,7 +917,8 @@ pub fn sync(sh: &Shared) {
                 .find_map(|n| elevation::of(ed.doc(), *n)),
         )
     };
-    set(ui.status, status);
+    set(ui.status, status.0);
+    set(ui.share, status.1);
     set(ui.peers, peers);
     set(ui.rev, rev);
     set(ui.tool, tool);
@@ -909,13 +931,13 @@ pub fn sync(sh: &Shared) {
     set(ui.elevation, height);
 }
 
-/// Opens the document where it lives: IndexedDB for a browser document, the
-/// server's room for a server document.
+/// Opens the document where it lives: this browser's copy, or the server's
+/// session for a guest.
 pub fn open(sh: &Shared) {
-    let home = sh.borrow().collab.home();
-    match home {
-        Home::Browser => host(sh),
-        Home::Server => connect(sh),
+    if sh.borrow().collab.loading() {
+        host(sh);
+    } else {
+        connect(sh);
     }
 }
 
@@ -924,9 +946,36 @@ fn host(sh: &Shared) {
     spawn_local(async move {
         let id = sh.borrow().collab.room.clone();
         let loaded = load(&id).await;
-        sh.borrow_mut().hosted(loaded);
+        let hosted = sh.borrow_mut().hosted(loaded);
+        if let Hosted::Connect = hosted {
+            connect(&sh);
+        }
         sync(&sh);
     });
+}
+
+/// Shares this browser's copy: seeds the server's session and copies the
+/// page's link for guests.
+pub fn share(sh: &Shared) {
+    if !sh.borrow_mut().collab.start_sharing() {
+        return;
+    }
+    if let Some(w) = web_sys::window()
+        && let Ok(href) = w.location().href()
+    {
+        let _ = w.navigator().clipboard().write_text(&href);
+    }
+    connect(sh);
+    sync(sh);
+}
+
+/// Leaves the session and hosts the copy in this tab again.
+pub fn stop_sharing(sh: &Shared) {
+    let rebuilt = sh.borrow_mut().collab.stop_sharing();
+    if rebuilt {
+        sh.borrow_mut().welcomed();
+    }
+    sync(sh);
 }
 
 async fn load(id: &str) -> Result<(Store, Option<Vec<u8>>), &'static str> {
@@ -954,12 +1003,25 @@ pub fn save(sh: &Shared, at: Option<f64>) {
             leptos::logging::warn!("save failed: {e:?}");
         }
         sh.borrow_mut().collab.saved(done.is_ok());
+        if done.is_ok() {
+            // A document listed before browsers kept copies is now kept here.
+            let id = sh.borrow().collab.room.clone();
+            let mut docs = load_documents();
+            if docs.home(&id) != Home::Browser {
+                docs.keep(&id);
+                save_documents(&docs);
+            }
+        }
         sync(&sh);
     });
 }
 
-/// Opens a socket to the room and keeps reopening it with backoff.
+/// Opens a socket to the room and keeps reopening it with backoff while the
+/// link wants one.
 fn connect(sh: &Shared) {
+    if !sh.borrow().collab.connects() {
+        return;
+    }
     let url = collab::url(&sh.borrow().collab.room);
     let w: Weak<RefCell<Editor>> = Rc::downgrade(sh);
     let (w1, w2, w3) = (w.clone(), w.clone(), w);
@@ -994,9 +1056,9 @@ fn connect(sh: &Shared) {
 fn lost(sh: &Shared) {
     let wait = sh.borrow_mut().collab.closed();
     sync(sh);
-    if sh.borrow().collab.outdated() {
+    let Some(wait) = wait else {
         return;
-    }
+    };
     let sh = sh.clone();
     set_timeout(move || connect(&sh), Duration::from_millis(u64::from(wait)));
 }

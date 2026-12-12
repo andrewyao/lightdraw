@@ -1,13 +1,19 @@
 //! The sync shell: the replica that outlives every connection, and the link
 //! that settles its edits.
 //!
-//! A server document's link is one WebSocket per attempt carrying binary
-//! `doc` frames. The first frame on each socket is the server's Welcome. The
-//! first ever Welcome builds the replica (`join`); later ones adopt the server
-//! state and resend what is still queued (`rejoin`). Nothing is sent before it.
+//! A document this browser holds is hosted by a `LocalRoom` in this tab,
+//! restored from and saved to IndexedDB, until its holder shares it. Sharing
+//! seeds the server's room with the replica's document and moves the link to
+//! the server; the copy keeps being saved from the replica. Stopping hosts it
+//! in the tab again. A guest, who opened a link and holds no copy, joins the
+//! session with a hello and keeps nothing; once the session has ended there
+//! is nothing to show.
 //!
-//! A browser document's link is a `LocalRoom` in this tab, restored from and
-//! saved to IndexedDB. It never opens a socket.
+//! A server link is one WebSocket per attempt carrying binary `doc` frames.
+//! The first frame the server sends is a Welcome, or Ended when no session
+//! is live. The first ever Welcome builds the replica (`join`); later ones
+//! adopt the server state and resend what is still queued (`rejoin`).
+//! Nothing is sent before it.
 
 use std::rc::Rc;
 
@@ -39,12 +45,35 @@ fn dir(path: &str) -> &str {
     path.rfind('/').map_or("/", |i| &path[..=i])
 }
 
-/// What one Welcome or server frame did.
+/// What one server frame did.
 #[derive(Debug)]
 pub enum Got {
     /// The replica was built or rebuilt from a Welcome. Rebuild everything.
     Welcome,
     Update(Update),
+    /// No session was live. The next socket seeds one; nothing changed yet.
+    Reseed,
+    /// No session was live and this tab cannot start one. The replica is
+    /// gone.
+    Ended,
+}
+
+/// What opening IndexedDB led to.
+#[derive(Debug)]
+pub enum Hosted {
+    /// The replica was built. Treat it like a first Welcome.
+    Welcome,
+    /// The document lives in a server session. Open a socket.
+    Connect,
+    /// Nothing to show.
+    Failed,
+}
+
+/// Whether the holder of this document can share it now, or stop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Share {
+    Start,
+    Stop,
 }
 
 /// A live socket and the handlers that keep it pumping.
@@ -103,26 +132,61 @@ pub struct Collab {
     link: Link,
 }
 
+/// Where edits settle. Only `Local` and `Sharing` hold a copy, and only they
+/// write IndexedDB.
 #[derive(Debug)]
 enum Link {
-    Browser(Hosting),
-    Server(Server),
-}
-
-#[derive(Debug)]
-enum Hosting {
     /// Waiting on IndexedDB. There is no replica yet.
-    Loading,
+    Loading(Then),
     /// Nothing is hosted, so nothing can overwrite what is stored.
     Failed(&'static str),
-    Open(Box<Hosted>),
+    /// This browser's copy, hosted in the tab. No socket.
+    Local(Box<Local>),
+    /// This browser's copy, shared through the server's room.
+    Sharing(Box<Sharing>),
+    /// Opened from a link with no copy. Keeps nothing.
+    Guest(Server),
+    /// A guest found no session. There is no replica.
+    Ended,
+}
+
+/// What `Loading` becomes.
+#[derive(Copy, Clone, Debug)]
+enum Then {
+    /// Host the stored copy in the tab.
+    Host,
+    /// A document listed before documents lived in browsers: join its
+    /// server session and start keeping a copy.
+    Migrate,
 }
 
 #[derive(Debug)]
-struct Hosted {
+struct Local {
     room: LocalRoom,
+    copy: Kept,
+}
+
+#[derive(Debug)]
+struct Sharing {
+    server: Server,
+    copy: Kept,
+    first: First,
+}
+
+/// What a sharing tab sends first on its next socket.
+#[derive(Copy, Clone, Debug)]
+enum First {
+    /// Start the session from the replica's document, or join it if live.
+    Seed,
+    /// Rejoin the session this tab was welcomed into.
+    Hello,
+}
+
+/// The IndexedDB copy and its save state.
+#[derive(Debug)]
+struct Kept {
     store: Store,
-    /// When the room last changed, if no write has started since. Page
+    /// When the document last changed, if no write has started since. Page
     /// clock, in ms.
     changed_at: Option<f64>,
     /// Writes started and not yet durable.
@@ -143,14 +207,15 @@ struct Server {
     outdated: bool,
 }
 
-/// A browser document is written this long after its last change.
+/// A copy is written this long after its last change.
 const SAVE_AFTER_MS: f64 = 300.0;
 
 impl Collab {
     pub fn new(room: String, home: Home) -> Collab {
         let link = match home {
-            Home::Browser => Link::Browser(Hosting::Loading),
-            Home::Server => Link::Server(Server::default()),
+            Home::Browser => Link::Loading(Then::Host),
+            Home::Server => Link::Loading(Then::Migrate),
+            Home::Guest => Link::Guest(Server::default()),
         };
         Collab {
             room,
@@ -159,11 +224,9 @@ impl Collab {
         }
     }
 
-    pub fn home(&self) -> Home {
-        match self.link {
-            Link::Browser(_) => Home::Browser,
-            Link::Server(_) => Home::Server,
-        }
+    /// Waiting on IndexedDB: call `host` with what it held.
+    pub fn loading(&self) -> bool {
+        matches!(self.link, Link::Loading(_))
     }
 
     pub fn replica(&self) -> Option<&Replica> {
@@ -174,98 +237,199 @@ impl Collab {
         self.replica.as_mut()
     }
 
-    /// Connected to the server. A browser document never is.
+    fn server(&self) -> Option<&Server> {
+        match &self.link {
+            Link::Sharing(s) => Some(&s.server),
+            Link::Guest(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn server_mut(&mut self) -> Option<&mut Server> {
+        match &mut self.link {
+            Link::Sharing(s) => Some(&mut s.server),
+            Link::Guest(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn copy_mut(&mut self) -> Option<&mut Kept> {
+        match &mut self.link {
+            Link::Local(l) => Some(&mut l.copy),
+            Link::Sharing(s) => Some(&mut s.copy),
+            _ => None,
+        }
+    }
+
+    /// In a server session and welcomed into it.
     pub fn online(&self) -> bool {
-        matches!(&self.link, Link::Server(s) if s.welcomed)
+        self.server().is_some_and(|s| s.welcomed)
+    }
+
+    /// The share control to show, if any.
+    pub fn share(&self) -> Option<Share> {
+        match &self.link {
+            Link::Local(_) => Some(Share::Start),
+            Link::Sharing(_) if self.replica.is_some() => Some(Share::Stop),
+            _ => None,
+        }
     }
 
     pub fn status(&self) -> String {
-        let text = match (&self.link, &self.replica) {
-            (Link::Browser(Hosting::Loading), _) => "opening",
-            (Link::Browser(Hosting::Failed(why)), _) => why,
-            (Link::Browser(Hosting::Open(h)), _) if h.failed => "could not save, retrying",
-            (Link::Browser(Hosting::Open(h)), _) if h.changed_at.is_some() || h.writing > 0 => {
-                "saving\u{2026}"
+        let saving = |c: &Kept| {
+            if c.failed {
+                Some("could not save, retrying")
+            } else if c.changed_at.is_some() || c.writing > 0 {
+                Some("saving\u{2026}")
+            } else {
+                None
             }
-            (Link::Browser(Hosting::Open(_)), _) => "saved in this browser",
-            (Link::Server(s), _) if s.outdated => "a newer version is out: reload the page",
-            (Link::Server(s), _) if s.welcomed => "online",
-            (Link::Server(_), None) => "connecting",
-            (Link::Server(_), Some(_)) => "offline, reconnecting",
+        };
+        let text = match &self.link {
+            Link::Loading(_) => "opening",
+            Link::Failed(why) => why,
+            Link::Local(l) => saving(&l.copy).unwrap_or("saved in this browser"),
+            Link::Ended => "This session has ended",
+            Link::Sharing(s) if s.server.outdated => "a newer version is out: reload the page",
+            Link::Guest(s) if s.outdated => "a newer version is out: reload the page",
+            Link::Sharing(s) if s.server.welcomed => {
+                return match saving(&s.copy) {
+                    Some(why) => format!("shared \u{b7} online \u{b7} {why}"),
+                    None => "shared \u{b7} online".into(),
+                };
+            }
+            Link::Sharing(_) if self.replica.is_none() => "connecting",
+            Link::Sharing(_) => "shared \u{b7} connecting",
+            Link::Guest(s) if s.welcomed => "online",
+            Link::Guest(_) if self.replica.is_none() => "connecting",
+            Link::Guest(_) => "offline, reconnecting",
         };
         text.into()
     }
 
-    /// Hosts a browser document from what IndexedDB held. True when the
-    /// replica was built: treat it like a first Welcome.
-    pub fn host(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) -> bool {
-        let Link::Browser(hosting) = &mut self.link else {
-            return false;
+    /// Takes what IndexedDB held for this document.
+    pub fn host(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) -> Hosted {
+        let Link::Loading(then) = self.link else {
+            return Hosted::Failed;
         };
-        let opened = loaded.and_then(|(store, bytes)| {
-            let room =
-                LocalRoom::restore(bytes.as_deref()).map_err(|_| "could not read this document")?;
-            Ok((room, store))
-        });
-        match opened {
-            Err(why) => {
-                *hosting = Hosting::Failed(why);
-                false
+        match (then, loaded) {
+            (Then::Host, Err(why)) => {
+                self.link = Link::Failed(why);
+                Hosted::Failed
             }
-            Ok((mut room, store)) => {
+            (Then::Host, Ok((store, bytes))) => {
+                let Ok(mut room) = LocalRoom::restore(bytes.as_deref()) else {
+                    self.link = Link::Failed("could not read this document");
+                    return Hosted::Failed;
+                };
                 self.replica = Some(room.join());
                 // Joining granted a client id that must not be reissued.
-                *hosting = Hosting::Open(Box::new(Hosted {
+                self.link = Link::Local(Box::new(Local {
                     room,
-                    store,
-                    changed_at: Some(now()),
-                    writing: 0,
-                    failed: false,
+                    copy: Kept::new(store, Some(now())),
                 }));
-                true
+                Hosted::Welcome
+            }
+            (Then::Migrate, Ok((store, _))) => {
+                self.link = Link::Sharing(Box::new(Sharing {
+                    server: Server::default(),
+                    copy: Kept::new(store, None),
+                    first: First::Hello,
+                }));
+                Hosted::Connect
+            }
+            (Then::Migrate, Err(why)) => {
+                leptos::logging::warn!("cannot keep a copy, joining as a guest: {why}");
+                self.link = Link::Guest(Server::default());
+                Hosted::Connect
             }
         }
     }
 
-    /// Starts writing a browser document's snapshot if it changed and has
-    /// been still for `SAVE_AFTER_MS` at `at`, or at once when `at` is None.
-    /// The future resolves when the write is durable; pass its outcome to
-    /// `saved`.
-    pub fn save(&mut self, at: Option<f64>) -> Option<JsFuture> {
-        let Link::Browser(Hosting::Open(h)) = &mut self.link else {
-            return None;
+    /// Moves a hosted document to a server session that its first socket
+    /// seeds. True when the caller should connect.
+    pub fn start_sharing(&mut self) -> bool {
+        let Link::Local(local) = std::mem::replace(&mut self.link, Link::Ended) else {
+            return false;
         };
-        let changed = h.changed_at?;
+        let Local { copy, .. } = *local;
+        self.link = Link::Sharing(Box::new(Sharing {
+            server: Server::default(),
+            copy,
+            first: First::Seed,
+        }));
+        true
+    }
+
+    /// Leaves the server session and hosts the document in the tab again,
+    /// as the replica holds it. True when the replica was rebuilt.
+    pub fn stop_sharing(&mut self) -> bool {
+        let (Link::Sharing(_), Some(replica)) = (&self.link, self.replica.as_mut()) else {
+            return false;
+        };
+        let Link::Sharing(sharing) = std::mem::replace(&mut self.link, Link::Ended) else {
+            unreachable!("matched above");
+        };
+        let Sharing {
+            server, mut copy, ..
+        } = *sharing;
+        if let Some(socket) = server.socket {
+            socket.close();
+        }
+        let room = LocalRoom::adopt(replica);
+        copy.changed_at.get_or_insert_with(now);
+        self.link = Link::Local(Box::new(Local { room, copy }));
+        true
+    }
+
+    /// Starts writing the copy if it changed and has been still for
+    /// `SAVE_AFTER_MS` at `at`, or at once when `at` is None. The future
+    /// resolves when the write is durable; pass its outcome to `saved`.
+    pub fn save(&mut self, at: Option<f64>) -> Option<JsFuture> {
+        let changed = self.copy_mut()?.changed_at?;
         if at.is_some_and(|t| t - changed < SAVE_AFTER_MS) {
             return None;
         }
-        h.changed_at = None;
-        match h.store.put(&self.room, &h.room.snapshot()) {
+        let bytes = match (&self.link, &self.replica) {
+            (Link::Local(l), _) => l.room.snapshot(),
+            (Link::Sharing(_), Some(r)) => doc::seed(r.doc()),
+            _ => return None,
+        };
+        let room = self.room.clone();
+        let copy = self.copy_mut()?;
+        copy.changed_at = None;
+        match copy.store.put(&room, &bytes) {
             Ok(write) => {
-                h.writing += 1;
+                copy.writing += 1;
                 Some(write)
             }
             Err(e) => {
                 leptos::logging::warn!("save failed: {e:?}");
-                h.failed = true;
-                h.changed_at = Some(now());
+                copy.failed = true;
+                copy.changed_at = Some(now());
                 None
             }
         }
     }
 
     pub fn saved(&mut self, ok: bool) {
-        if let Link::Browser(Hosting::Open(h)) = &mut self.link {
-            h.writing -= 1;
-            h.failed = !ok;
+        if let Some(copy) = self.copy_mut() {
+            copy.writing = copy.writing.saturating_sub(1);
+            copy.failed = !ok;
             if !ok {
-                h.changed_at.get_or_insert_with(now);
+                copy.changed_at.get_or_insert_with(now);
             }
         }
     }
 
+    /// True while the link wants a socket.
+    pub fn connects(&self) -> bool {
+        self.server().is_some_and(|s| !s.outdated)
+    }
+
     pub fn attach(&mut self, socket: Socket) {
-        let Link::Server(s) = &mut self.link else {
+        let Some(s) = self.server_mut() else {
+            socket.close();
             return;
         };
         if let Some(old) = s.socket.take() {
@@ -276,78 +440,126 @@ impl Collab {
     }
 
     pub fn opened(&self) {
-        let Link::Server(s) = &self.link else {
-            return;
+        let r = self.replica.as_ref();
+        let first = match &self.link {
+            Link::Sharing(s) => match (s.first, r) {
+                (First::Seed, Some(r)) => r.seed(),
+                (_, Some(r)) => r.hello_again(),
+                (_, None) => Replica::hello(),
+            },
+            Link::Guest(_) => r.map_or_else(Replica::hello, Replica::hello_again),
+            _ => return,
         };
-        let hello = match &self.replica {
-            None => Replica::hello(),
-            Some(r) => r.hello_again(),
-        };
-        if let Some(socket) = &s.socket {
-            socket.send(&hello);
+        if let Some(socket) = self.server().and_then(|s| s.socket.as_ref()) {
+            socket.send(&first);
         }
     }
 
     /// One frame from the server.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Got, WireError> {
-        let Link::Server(s) = &mut self.link else {
-            return Err(WireError::Unexpected);
+        let welcomed = self.server().is_some_and(|s| s.welcomed);
+        if !welcomed && Replica::ended(bytes) {
+            return Ok(self.ended());
+        }
+        let got = match &mut self.link {
+            Link::Sharing(s) => receive(&mut s.server, &mut self.replica, bytes),
+            Link::Guest(s) => receive(s, &mut self.replica, bytes),
+            _ => return Err(WireError::Unexpected),
         };
-        let got = receive(s, &mut self.replica, bytes);
-        if let Err(WireError::Version { .. }) = got {
+        if let Err(WireError::Version { .. }) = got
+            && let Some(s) = self.server_mut()
+        {
             s.outdated = true;
+        }
+        if let (Link::Sharing(s), Ok(g)) = (&mut self.link, &got) {
+            if let Got::Welcome = g {
+                s.first = First::Hello;
+            }
+            if !matches!(g, Got::Update(u) if u.peers_changed) {
+                s.copy.changed_at.get_or_insert_with(now);
+            }
         }
         got
     }
 
-    pub fn outdated(&self) -> bool {
-        matches!(&self.link, Link::Server(s) if s.outdated)
-    }
-
-    /// Applies locally and settles it over the link. A browser document's
-    /// room acks before this returns. A server document's edit is sent if
-    /// online; offline edits are resent by `rejoin`. None before the replica
-    /// exists.
-    pub fn edit(&mut self, changes: Vec<Change>) -> Option<Result<Edit, Reject>> {
-        let r = self.replica.as_mut()?;
-        match &mut self.link {
-            Link::Browser(Hosting::Open(h)) => {
-                let result = h.room.edit(r, changes);
-                if result.is_ok() {
-                    h.changed_at = Some(now());
-                }
-                Some(result)
+    /// The server had no session. A sharing tab with a replica seeds one on
+    /// its next socket; anyone else has nothing left to show.
+    fn ended(&mut self) -> Got {
+        match (&mut self.link, &self.replica) {
+            (Link::Sharing(s), Some(_)) => {
+                s.first = First::Seed;
+                Got::Reseed
             }
-            Link::Browser(_) => None,
-            Link::Server(s) => {
-                let result = r.edit(changes);
-                if let Ok(e) = &result {
-                    s.send(&e.send);
+            _ => {
+                if let Some(socket) = self.server_mut().and_then(|s| s.socket.take()) {
+                    socket.close();
                 }
-                Some(result)
+                self.link = Link::Ended;
+                self.replica = None;
+                Got::Ended
             }
         }
     }
 
-    /// Shown to the server's other clients. A browser document has none.
+    /// Applies locally and settles it over the link. A hosted document's
+    /// room acks before this returns. In a session the edit is sent if
+    /// online; offline edits are resent by `rejoin`. None without a replica.
+    pub fn edit(&mut self, changes: Vec<Change>) -> Option<Result<Edit, Reject>> {
+        let r = self.replica.as_mut()?;
+        let result = match &mut self.link {
+            Link::Local(l) => l.room.edit(r, changes),
+            Link::Sharing(s) => send_edit(&s.server, r, changes),
+            Link::Guest(s) => send_edit(s, r, changes),
+            Link::Loading(_) | Link::Failed(_) | Link::Ended => return None,
+        };
+        if result.is_ok()
+            && let Some(copy) = self.copy_mut()
+        {
+            copy.changed_at = Some(now());
+        }
+        Some(result)
+    }
+
+    /// Shown to the session's other clients. A hosted document has none.
     pub fn presence(&self, p: &Presence) {
-        if let (Link::Server(s), Some(r)) = (&self.link, &self.replica) {
+        if let (Some(s), Some(r)) = (self.server(), &self.replica) {
             s.send(&r.presence(p));
         }
     }
 
-    /// The socket is gone. Returns how long to wait before the next try.
-    pub fn closed(&mut self) -> u32 {
-        let Link::Server(s) = &mut self.link else {
-            return 0;
-        };
+    /// The socket is gone. Returns how long to wait before the next try, or
+    /// None when the link wants no socket.
+    pub fn closed(&mut self) -> Option<u32> {
+        let s = self.server_mut()?;
         if let Some(old) = s.socket.take() {
             old.close();
         }
         s.welcomed = false;
+        if s.outdated {
+            return None;
+        }
         s.attempts = s.attempts.saturating_add(1);
-        (250u32 << s.attempts.min(5)).min(5000)
+        Some((250u32 << s.attempts.min(5)).min(5000))
     }
+}
+
+impl Kept {
+    fn new(store: Store, changed_at: Option<f64>) -> Kept {
+        Kept {
+            store,
+            changed_at,
+            writing: 0,
+            failed: false,
+        }
+    }
+}
+
+fn send_edit(s: &Server, r: &mut Replica, changes: Vec<Change>) -> Result<Edit, Reject> {
+    let result = r.edit(changes);
+    if let Ok(e) = &result {
+        s.send(&e.send);
+    }
+    result
 }
 
 fn receive(s: &mut Server, replica: &mut Option<Replica>, bytes: &[u8]) -> Result<Got, WireError> {

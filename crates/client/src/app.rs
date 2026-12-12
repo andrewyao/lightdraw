@@ -18,6 +18,7 @@ use leptos::task::spawn_local;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DragEvent, Element, KeyboardEvent, PointerEvent, WheelEvent};
 
+use crate::collab::Share;
 use crate::debug;
 use crate::editor::{self, Editor, Shared, Ui, available, sync};
 
@@ -519,6 +520,29 @@ fn App(id: String, label: String, home: Home) -> impl IntoView {
                     <DocumentName id=id.clone() label/>
                     " "
                     <span data-testid="status">{move || ui.status.get()}</span>
+                    {move || match ui.share.get() {
+                        Some(Share::Start) => view! {
+                            <button
+                                data-testid="share"
+                                title="Start a session from this copy and copy its link"
+                                on:click=move |_| sv.with_value(editor::share)
+                            >
+                                "Share"
+                            </button>
+                        }
+                        .into_any(),
+                        Some(Share::Stop) => view! {
+                            <button
+                                data-testid="stop-sharing"
+                                title="Leave the session and keep editing this copy alone"
+                                on:click=move |_| sv.with_value(editor::stop_sharing)
+                            >
+                                "Stop sharing"
+                            </button>
+                        }
+                        .into_any(),
+                        None => ().into_any(),
+                    }}
                     " · "
                     <span data-testid="gpu-status">{move || ui.gpu.get()}</span>
                 </div>
