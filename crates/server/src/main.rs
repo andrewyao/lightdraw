@@ -1,7 +1,7 @@
 //! `PORT` (default 8080), `LIGHTDRAW_DATA` (default `./data`, rooms saved by
 //! older servers, only read), `LIGHTDRAW_DIST` (default `crates/client/dist`),
-//! and `LIGHTDRAW_GRACE_MS` (default 60000, how long a session outlives its
-//! last socket). `PORT=0` picks a free port and logs it.
+//! and `LIGHTDRAW_GRACE_MS` (default 5000, how long a room down to one
+//! member lasts). `PORT=0` picks a free port and logs it.
 
 use std::env;
 use std::path::PathBuf;

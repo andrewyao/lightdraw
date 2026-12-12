@@ -5,10 +5,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{
-    Client, ROOM, create, ended, eventually, local_replica, make, set_x, settle, sized, start,
-    start_grace, until,
+    Bell, Client, ROOM, create, ended, eventually, local_replica, make, pair, pair_in, set_x,
+    settle, sized, start, start_config, start_grace, until,
 };
 use doc::{Attr, AttrKey, Authority, Cell, Doc, Kind, NodeId, Prop, PropKey, Replica, To};
+use server::Config;
 
 fn x_of(doc: &Doc, node: NodeId) -> Option<i32> {
     match doc.prop(node, &PropKey::Attr(AttrKey::X))? {
@@ -67,56 +68,161 @@ fn page_in(rep: &mut Replica) -> (NodeId, Vec<doc::Change>) {
     )
 }
 
+/// The server is told so in a way tests can wait on: a doorbell holds no
+/// document, and the room's task runs only for its socket.
+async fn listening(server: &server::Server) {
+    eventually(|| server.rooms().live_count() == 1).await;
+    assert_eq!(server.rooms().sessions(), 0);
+}
+
 #[tokio::test]
-async fn a_hello_with_no_session_live_is_told_it_ended() {
+async fn a_hello_with_nobody_listening_is_told_it_ended_at_once() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
     assert!(ended(server.addr()).await);
     eventually(|| server.rooms().live_count() == 0).await;
+    assert_eq!(server.rooms().sessions(), 0);
     server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_session_outlives_its_last_socket_for_the_grace_period_and_writes_nothing() {
+async fn a_doorbell_with_no_invitee_holds_no_document_and_writes_nothing() {
     let data = tempfile::tempdir().unwrap();
-    let grace = Duration::from_millis(400);
-    let server = start_grace(data.path(), grace).await;
-    let mut host = Client::seed(server.addr()).await;
-    let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
-    let shape = make(&mut host, Kind::Shape, page, sized(1, 2, 3, 4)).await;
-    host.close().await;
-
-    tokio::time::sleep(grace / 2).await;
-    let mut guest = Client::connect(server.addr()).await;
+    let server = start(data.path()).await;
+    let mut bell = Bell::listen(server.addr(), local_replica()).await;
+    listening(&server).await;
     assert!(
-        guest.doc().is_live(shape),
-        "a join in the grace period sees the session"
+        !bell.rung(Duration::from_millis(200)).await,
+        "nobody asked, so nothing rings"
     );
-    tokio::time::sleep(grace).await;
-    assert_eq!(
-        server.rooms().live_count(),
-        1,
-        "the join cancelled the grace period"
-    );
-    let mut late = Client::connect(server.addr()).await;
-    settle(&mut [&mut guest, &mut late]).await;
-    guest.close().await;
-    late.close().await;
-
-    eventually(|| server.rooms().live_count() == 0).await;
-    assert!(
-        ended(server.addr()).await,
-        "after the grace period the session ended"
-    );
+    assert_eq!(server.rooms().sessions(), 0, "still no document");
     assert!(files(data.path()).is_empty(), "nothing was written");
     server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_seed_into_a_live_session_joins_it_and_its_document_is_ignored() {
+async fn a_seed_with_nobody_waiting_is_told_it_is_alone_and_listens() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
-    let mut host = Client::seed(server.addr()).await;
+    let mut lone = Bell::listen(server.addr(), local_replica()).await;
+    listening(&server).await;
+    lone.offer().await;
+    let reply = lone.next(Duration::from_secs(1)).await.expect("a reply");
+    assert!(Replica::alone(&reply), "one seed starts no room");
+    assert_eq!(server.rooms().sessions(), 0);
+
+    let (host, guest) = tokio::join!(lone.answer(), Client::connect(server.addr()));
+    assert!(guest.doc().encode() == host.doc().encode(), "it listened");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_invitee_rings_the_holder_who_seeds_and_edits_relay() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path()).await;
+    let (mut host, mut guest) = pair(server.addr()).await;
+    assert_eq!(server.rooms().sessions(), 1);
+    let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
+    settle(&mut [&mut host, &mut guest]).await;
+    let shape = make(&mut guest, Kind::Shape, page, sized(1, 2, 3, 4)).await;
+    settle(&mut [&mut host, &mut guest]).await;
+    assert!(host.doc().is_live(shape));
+    assert!(files(data.path()).is_empty(), "nothing was written");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn when_the_invitee_leaves_the_holder_is_alone_after_grace_and_listens_again() {
+    let data = tempfile::tempdir().unwrap();
+    let grace = Duration::from_millis(200);
+    let server = start_grace(data.path(), grace).await;
+    let (mut host, mut guest) = pair(server.addr()).await;
+    let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
+    let shape = make(&mut host, Kind::Shape, page, sized(0, 0, 1, 1)).await;
+    acked(&mut host, set_x(shape, 7)).await;
+    settle(&mut [&mut host, &mut guest]).await;
+    guest.close().await;
+
+    tokio::time::sleep(grace / 2).await;
+    assert!(!host.alone, "not before the grace period ends");
+    until(&mut [&mut host], |cs| cs[0].alone).await;
+    eventually(|| server.rooms().sessions() == 0).await;
+    assert_eq!(server.rooms().live_count(), 1, "the holder still listens");
+
+    let bell = host.into_bell().await;
+    let (host, guest) = tokio::join!(bell.answer(), Client::connect(server.addr()));
+    assert_eq!(
+        x_of(guest.doc(), shape),
+        Some(7),
+        "the holder's copy came back"
+    );
+    assert!(guest.doc().encode() == host.doc().encode());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn when_the_holder_leaves_the_guest_is_alone() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_grace(data.path(), Duration::from_millis(50)).await;
+    let (mut host, mut guest) = pair(server.addr()).await;
+    let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
+    settle(&mut [&mut host, &mut guest]).await;
+    host.close().await;
+    until(&mut [&mut guest], |cs| cs[0].alone).await;
+    eventually(|| server.rooms().sessions() == 0).await;
+    assert!(
+        guest.doc().is_live(page),
+        "the guest still holds the document"
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_holder_reloading_within_grace_rejoins_and_nobody_is_alone() {
+    let data = tempfile::tempdir().unwrap();
+    let grace = Duration::from_millis(300);
+    let server = start_grace(data.path(), grace).await;
+    let (mut host, mut guest) = pair(server.addr()).await;
+    let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
+    settle(&mut [&mut host, &mut guest]).await;
+    host.drop_socket();
+
+    let mut bell = Bell::listen(server.addr(), host.rep).await;
+    assert!(
+        bell.rung(Duration::from_secs(1)).await,
+        "a live room rings a listener at once"
+    );
+    let mut host = bell.seed().await;
+    settle(&mut [&mut host, &mut guest]).await;
+    tokio::time::sleep(grace * 2).await;
+    let shape = make(&mut host, Kind::Shape, page, vec![]).await;
+    until(&mut [&mut guest], |cs| cs[0].doc().is_live(shape)).await;
+    assert!(!guest.alone && !host.alone);
+    assert_eq!(server.rooms().sessions(), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_parked_hello_nobody_answers_is_ended_and_the_silent_listener_dropped() {
+    let data = tempfile::tempdir().unwrap();
+    let mut config = Config::new(data.path().into(), data.path().join("no-dist"));
+    config.ring = Duration::from_millis(100);
+    let server = start_config(config).await;
+    let mut silent = Bell::listen(server.addr(), local_replica()).await;
+    listening(&server).await;
+    assert!(ended(server.addr()).await, "nobody seeded in time");
+    assert!(silent.rung(Duration::from_secs(1)).await);
+    assert!(silent.closed_by_server().await);
+    assert_eq!(server.rooms().sessions(), 0);
+    eventually(|| server.rooms().live_count() == 0).await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_listener_joins_a_live_room_and_its_document_is_ignored() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path()).await;
+    let (mut host, mut guest) = pair(server.addr()).await;
     let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
 
     let mut stale = NodeId::ROOT;
@@ -131,42 +237,35 @@ async fn a_seed_into_a_live_session_joins_it_and_its_document_is_ignored() {
         host.rep.client(),
         "both rooms issued the same id"
     );
-    assert!(copy.doc().is_live(stale));
-    let mut other = Client::seed_from(server.addr(), copy).await;
-    settle(&mut [&mut host, &mut other]).await;
+    let bell = Bell::listen(server.addr(), copy).await;
+    let mut other = bell.answer().await;
+    settle(&mut [&mut host, &mut guest, &mut other]).await;
     assert!(other.doc().is_live(page));
     assert!(
         !other.doc().is_live(stale),
-        "the late seed's own content is not in the session"
+        "the late seed's own content is not in the room"
     );
-    assert_ne!(
-        other.rep.client(),
-        host.rep.client(),
-        "a late seed gets a fresh id"
-    );
-    let a = make(&mut host, Kind::Shape, page, vec![]).await;
-    let b = make(&mut other, Kind::Shape, page, vec![]).await;
-    assert_ne!(a, b);
-    settle(&mut [&mut host, &mut other]).await;
+    assert_ne!(other.rep.client(), host.rep.client(), "a fresh id");
     server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_copy_restarts_an_ended_session_with_its_latest_content() {
+async fn two_holders_listening_start_a_room_from_the_older_ones_document() {
     let data = tempfile::tempdir().unwrap();
-    let server = start_grace(data.path(), Duration::from_millis(50)).await;
-    let mut host = Client::seed(server.addr()).await;
-    let page = make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
-    let shape = make(&mut host, Kind::Shape, page, sized(0, 0, 1, 1)).await;
-    acked(&mut host, set_x(shape, 7)).await;
-    host.close().await;
-    eventually(|| server.rooms().live_count() == 0).await;
-    assert!(ended(server.addr()).await);
-
-    let host = Client::seed_from(server.addr(), host.rep).await;
-    let guest = Client::connect(server.addr()).await;
-    assert_eq!(x_of(guest.doc(), shape), Some(7));
-    assert!(guest.doc().encode() == host.doc().encode());
+    let server = start(data.path()).await;
+    let mut older = NodeId::ROOT;
+    let (_, first) = settled_copy(|rep| {
+        let (p, changes) = page_in(rep);
+        older = p;
+        changes
+    });
+    let (_, second) = settled_copy(|rep| page_in(rep).1);
+    let bell = Bell::listen(server.addr(), first).await;
+    listening(&server).await;
+    let late = Bell::listen(server.addr(), second).await;
+    let (mut a, mut b) = tokio::join!(bell.answer(), late.answer());
+    settle(&mut [&mut a, &mut b]).await;
+    assert!(b.doc().is_live(older), "the older listener's document won");
     server.shutdown().await.unwrap();
 }
 
@@ -174,8 +273,7 @@ async fn a_copy_restarts_an_ended_session_with_its_latest_content() {
 async fn a_batch_whose_ack_was_lost_applies_exactly_once() {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path()).await;
-    let mut a = Client::seed(server.addr()).await;
-    let mut b = Client::connect(server.addr()).await;
+    let (mut a, mut b) = pair(server.addr()).await;
     let page = make(&mut a, Kind::Page, NodeId::ROOT, vec![]).await;
     let shape = make(&mut a, Kind::Shape, page, vec![]).await;
     settle(&mut [&mut a, &mut b]).await;
@@ -256,24 +354,32 @@ async fn a_room_saved_by_an_older_server_opens_for_a_hello_and_is_never_written(
     );
 
     let (_, copy) = settled_copy(|rep| page_in(rep).1);
-    let seeded = Client::seed_from(server.addr(), copy).await;
-    assert!(!seeded.doc().is_live(shape), "a seed wins over saved files");
+    let (_, guest) = pair_in(server.addr(), ROOM, copy).await;
+    assert!(
+        !guest.doc().is_live(shape),
+        "a listener's seed wins over saved files"
+    );
     server.shutdown().await.unwrap();
     assert!(files(data.path()) == before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sessions_starting_and_ending_under_churn_lose_no_joins() {
+async fn rooms_starting_and_ending_under_churn_lose_no_joins() {
     let data = tempfile::tempdir().unwrap();
     let server = start_grace(data.path(), Duration::ZERO).await;
     let addr = server.addr();
     let workers: Vec<_> = (0..4)
-        .map(|_| {
+        .map(|w| {
             tokio::spawn(async move {
+                let room = format!("churn-{w}");
                 for _ in 0..15 {
-                    let mut c = Client::seed_from(addr, local_replica()).await;
-                    make(&mut c, Kind::Page, NodeId::ROOT, vec![]).await;
-                    c.close().await;
+                    let (mut host, mut guest) = pair_in(addr, &room, local_replica()).await;
+                    make(&mut host, Kind::Page, NodeId::ROOT, vec![]).await;
+                    // Guest first: a holder left alone in a dying room
+                    // would otherwise ring the next bell into it, which
+                    // these helpers, unlike a tab, do not follow.
+                    guest.close().await;
+                    host.close().await;
                 }
             })
         })
@@ -287,5 +393,6 @@ async fn sessions_starting_and_ending_under_churn_lose_no_joins() {
         .await
         .expect("no join hung");
     eventually(|| server.rooms().live_count() == 0).await;
+    assert_eq!(server.rooms().sessions(), 0);
     server.shutdown().await.unwrap();
 }

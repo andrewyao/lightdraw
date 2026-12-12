@@ -1,22 +1,27 @@
 //! Rooms: one tokio task per room name in use, each the only owner of its
 //! `Authority`. Sockets talk to a room through its channel.
 //!
-//! A room holds a document only while a session is live. A `Seed` starts
-//! the session; a `Hello` with no session live is told it ended. After the
-//! last socket leaves, the session lasts `grace` longer so a reload or a
-//! dropped connection can come back, then the document is dropped. Nothing
-//! is written to disk. A room saved by an older server is read once, as if
-//! seeded, when a `Hello` finds no session.
+//! A room holds a document only while two or more people are in it. A
+//! holder who invites keeps an idle socket that sent `Listen`; it carries no
+//! document. When a `Hello` arrives, or a second holder listens, the oldest
+//! listener is sent `Ring` and answers with a `Seed` that starts the room.
+//! Every other listener is then rung and joins. When the room is down to
+//! one member for `grace`, that member is sent `Alone`, the document is
+//! dropped, and its socket listens again. Nothing is written to disk. A
+//! room saved by an older server is read, as if seeded, when a `Hello`
+//! finds nobody listening.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use doc::{Authority, ClientId, Opening, Start, Step, To, WireError};
+use doc::{Authority, ClientId, Frame, Opening, Start, Step, To, WireError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::legacy;
@@ -74,8 +79,11 @@ enum Cmd {
 pub struct Config {
     /// Where older servers saved rooms. Only read.
     pub data: PathBuf,
-    /// How long a session outlives its last socket.
+    /// How long a room down to one member lasts, so a reload does not end
+    /// it.
     pub grace: Duration,
+    /// How long a ring waits for its `Seed`.
+    pub ring: Duration,
 }
 
 /// The live rooms. The lock guards only this map, never an `Authority`.
@@ -86,6 +94,8 @@ pub struct Rooms(Arc<Shared>);
 struct Shared {
     config: Config,
     state: Mutex<Registry>,
+    /// Rooms holding a document.
+    sessions: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -131,6 +141,7 @@ impl Rooms {
         Rooms(Arc::new(Shared {
             config,
             state: Mutex::new(Registry::default()),
+            sessions: AtomicUsize::new(0),
         }))
     }
 
@@ -185,10 +196,15 @@ impl Rooms {
         }
     }
 
-    /// Rooms with a running task: a live session, one in its grace period,
-    /// or one just refusing a socket.
+    /// Rooms with a running task: one holding a document, sockets
+    /// listening, or a socket just refused.
     pub fn live_count(&self) -> usize {
         self.0.state.lock().expect("registry lock").live.len()
+    }
+
+    /// Rooms holding a document.
+    pub fn sessions(&self) -> usize {
+        self.0.sessions.load(Ordering::Relaxed)
     }
 
     fn live(&self, room: &RoomName) -> Option<(u64, mpsc::UnboundedSender<Cmd>)> {
@@ -242,206 +258,486 @@ struct Socket {
     out: mpsc::UnboundedSender<Out>,
 }
 
+impl Socket {
+    fn send(&self, frame: &Frame) {
+        let _ = self
+            .out
+            .send(Out::Frame(Bytes::copy_from_slice(frame.as_bytes())));
+    }
+
+    fn close(&self) {
+        let _ = self.out.send(Out::Close);
+    }
+}
+
+/// A `Hello` waiting for a listener's `Seed`. Its join is answered once the
+/// room starts or the wait times out.
+struct Parked {
+    socket: Socket,
+    first: Bytes,
+    reply: oneshot::Sender<Result<(), ()>>,
+}
+
 struct Room {
+    rooms: Rooms,
     name: RoomName,
-    /// Some while a session is live.
-    auth: Option<Authority>,
-    clients: HashMap<ClientId, Socket>,
+    /// Holders' idle sockets, oldest first. They carry no document.
+    listeners: Vec<Socket>,
+    phase: Phase,
+}
+
+enum Phase {
+    /// No document. Nobody asked for one, or nobody but listeners.
+    Idle,
+    /// Someone wants the document and `rung`, the oldest listener, was
+    /// asked for it. `parked` may be empty when a second listener asked.
+    Ringing {
+        rung: ConnId,
+        parked: Vec<Parked>,
+        since: Instant,
+    },
+    Live(Box<Session>),
+}
+
+struct Session {
+    auth: Authority,
+    members: HashMap<ClientId, Socket>,
     conns: HashMap<ConnId, ClientId>,
+    /// Since when one member is left. With none the room ends at once.
+    thinned: Option<Instant>,
 }
 
 async fn run(rooms: Rooms, name: RoomName, epoch: u64, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-    let config = &rooms.0.config;
     let mut room = Room {
+        rooms: rooms.clone(),
         name: name.clone(),
-        auth: None,
-        clients: HashMap::new(),
-        conns: HashMap::new(),
+        listeners: Vec::new(),
+        phase: Phase::Idle,
     };
     loop {
-        let cmd = if room.clients.is_empty() {
-            let wait = if room.auth.is_some() {
-                config.grace
-            } else {
-                Duration::ZERO
-            };
-            match tokio::time::timeout(wait, rx.recv()).await {
-                Ok(cmd) => cmd,
-                Err(_) => {
-                    if room.auth.take().is_some() {
-                        info!(room = name.as_str(), "session ended");
-                    }
-                    if rooms.retire(&name, epoch, &rx) {
-                        return;
-                    }
-                    continue;
-                }
+        if room.empty() {
+            if rooms.retire(&name, epoch, &rx) {
+                return;
             }
-        } else {
-            rx.recv().await
+        } else if room.deadline().is_some_and(|at| at <= Instant::now()) {
+            // Before any queued command, so a listener is never rung into
+            // a room whose grace already ran out.
+            room.expire();
+            continue;
+        }
+        let cmd = match room.deadline() {
+            None => rx.recv().await,
+            Some(at) => match tokio::time::timeout_at(at, rx.recv()).await {
+                Ok(cmd) => cmd,
+                Err(_) => continue,
+            },
         };
         match cmd {
             Some(Cmd::Shutdown) | None => {
                 room.close_all();
                 return;
             }
-            Some(cmd) => room.handle(cmd, config),
+            Some(cmd) => room.handle(cmd),
         }
     }
 }
 
 impl Room {
-    fn handle(&mut self, cmd: Cmd, config: &Config) {
+    /// When `expire` is next due.
+    fn deadline(&self) -> Option<Instant> {
+        let config = &self.rooms.0.config;
+        match &self.phase {
+            Phase::Idle => None,
+            Phase::Ringing { since, .. } => Some(*since + config.ring),
+            Phase::Live(s) => s.thinned.map(|t| t + config.grace),
+        }
+    }
+
+    fn empty(&self) -> bool {
+        matches!(self.phase, Phase::Idle) && self.listeners.is_empty()
+    }
+
+    /// A deadline passed. A ring nobody answered ends its parked hellos and
+    /// drops the silent listener; a room down to one member for the grace
+    /// period sends it `Alone` and drops the document.
+    fn expire(&mut self) {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Idle => {}
+            Phase::Ringing { rung, parked, .. } => {
+                warn!(room = self.name.as_str(), conn = rung, "no answer to ring");
+                end(parked);
+                if let Some(s) = self.take_listener(rung) {
+                    s.close();
+                }
+                self.ring_if_wanted();
+            }
+            Phase::Live(s) => self.end_session(*s),
+        }
+    }
+
+    /// Drops the document. The member left, if any, listens again.
+    fn end_session(&mut self, s: Session) {
+        self.rooms.0.sessions.fetch_sub(1, Ordering::Relaxed);
+        info!(room = self.name.as_str(), "session ended");
+        for (_, last) in s.members {
+            last.send(&Authority::alone());
+            self.listeners.push(last);
+        }
+        self.phase = Phase::Idle;
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Join {
                 conn,
                 first,
                 out,
                 reply,
-            } => match self.connect(&first, &out, config) {
-                Err(why) => {
-                    warn!(
-                        room = self.name.as_str(),
-                        conn,
-                        ?why,
-                        "rejected first frame"
-                    );
-                    let _ = reply.send(Err(()));
-                }
-                Ok(None) => {
-                    info!(room = self.name.as_str(), conn, "no session, ended");
-                    let _ = reply.send(Err(()));
-                }
-                Ok(Some((client, step))) => {
-                    if let Some(old) = self.clients.insert(client, Socket { conn, out }) {
-                        self.conns.remove(&old.conn);
-                        let _ = old.out.send(Out::Close);
-                    }
-                    self.conns.insert(conn, client);
-                    let _ = reply.send(Ok(()));
-                    info!(
-                        room = self.name.as_str(),
-                        conn,
-                        client = client.get(),
-                        "connect"
-                    );
-                    self.perform(step);
-                }
-            },
-            Cmd::Frame { conn, bytes } => {
-                let (Some(&client), Some(auth)) = (self.conns.get(&conn), self.auth.as_mut())
-                else {
-                    return;
-                };
-                match auth.receive(client, &bytes) {
-                    Ok(step) => self.perform(step),
+            } => {
+                let socket = Socket { conn, out };
+                match Authority::opening(&first) {
                     Err(why) => {
                         warn!(
                             room = self.name.as_str(),
                             conn,
-                            client = client.get(),
                             ?why,
-                            "protocol error, closing socket"
+                            "rejected first frame"
                         );
-                        if let Some(s) = self.clients.get(&client) {
-                            let _ = s.out.send(Out::Close);
-                        }
-                        self.leave(conn);
+                        let _ = reply.send(Err(()));
                     }
+                    Ok(Opening::Listen) => {
+                        let _ = reply.send(Ok(()));
+                        self.listen(socket);
+                    }
+                    Ok(Opening::Seed) => {
+                        let ok = self.seed(socket, &first);
+                        let _ = reply.send(if ok { Ok(()) } else { Err(()) });
+                    }
+                    Ok(Opening::Hello) => self.hello(Parked {
+                        socket,
+                        first,
+                        reply,
+                    }),
                 }
             }
+            Cmd::Frame { conn, bytes } => self.frame(conn, &bytes),
             Cmd::Leave { conn } => self.leave(conn),
             Cmd::Shutdown => {}
         }
     }
 
-    /// Welcomes a first frame into the live session, or starts one. `None`
-    /// means no session is live and none could start; the `Ended` reply is
-    /// already queued on `out`.
-    fn connect(
-        &mut self,
-        first: &[u8],
-        out: &mpsc::UnboundedSender<Out>,
-        config: &Config,
-    ) -> Result<Option<(ClientId, Step)>, WireError> {
-        if let Some(auth) = &mut self.auth {
-            return auth.connect(first).map(Some);
+    fn listen(&mut self, socket: Socket) {
+        info!(room = self.name.as_str(), conn = socket.conn, "listening");
+        if let Phase::Live(_) = self.phase {
+            socket.send(&Authority::ring());
         }
-        match Authority::opening(first)? {
-            Opening::Listen => Err(WireError::Unexpected),
-            Opening::Seed => {
-                let Start { room, client, step } = Authority::start(first)?;
-                info!(room = self.name.as_str(), "session started from a seed");
-                self.auth = Some(room);
-                Ok(Some((client, step)))
+        self.listeners.push(socket);
+        if let Phase::Idle = self.phase {
+            self.ring_if_wanted();
+        }
+    }
+
+    /// Starts ringing from `Idle` when two holders listen: they are two
+    /// people, and the older one's document wins.
+    fn ring_if_wanted(&mut self) {
+        if self.listeners.len() >= 2 {
+            self.ring(Vec::new());
+        }
+    }
+
+    /// Rings the oldest listener for `parked`. With no listener left the
+    /// hellos are told the session ended.
+    fn ring(&mut self, parked: Vec<Parked>) {
+        let Some(oldest) = self.listeners.first() else {
+            end(parked);
+            self.phase = Phase::Idle;
+            return;
+        };
+        info!(room = self.name.as_str(), conn = oldest.conn, "ringing");
+        oldest.send(&Authority::ring());
+        self.phase = Phase::Ringing {
+            rung: oldest.conn,
+            parked,
+            since: Instant::now(),
+        };
+    }
+
+    fn hello(&mut self, p: Parked) {
+        match &mut self.phase {
+            Phase::Live(s) => {
+                let joined = s.connect(p.socket, &p.first);
+                let _ = p.reply.send(if joined { Ok(()) } else { Err(()) });
             }
-            Opening::Hello => match self.legacy(config) {
-                Some(mut auth) => {
-                    let joined = auth.connect(first)?;
+            Phase::Ringing { parked, .. } => parked.push(p),
+            Phase::Idle if !self.listeners.is_empty() => self.ring(vec![p]),
+            Phase::Idle => match self.legacy() {
+                Some(auth) => {
                     info!(
                         room = self.name.as_str(),
                         "session started from saved files"
                     );
-                    self.auth = Some(auth);
-                    Ok(Some(joined))
+                    let mut s = Session::new(auth);
+                    let joined = s.connect(p.socket, &p.first);
+                    let _ = p.reply.send(if joined { Ok(()) } else { Err(()) });
+                    self.go_live(s);
                 }
                 None => {
-                    let ended = Authority::ended();
-                    let _ = out.send(Out::Frame(Bytes::copy_from_slice(ended.as_bytes())));
-                    Ok(None)
+                    info!(room = self.name.as_str(), "nobody holds it, ended");
+                    end(vec![p]);
                 }
             },
         }
     }
 
-    fn legacy(&self, config: &Config) -> Option<Authority> {
-        legacy::restore(&config.data.join(self.name.as_str())).unwrap_or_else(|why| {
+    /// A `Seed`, first or from a listener. With nobody waiting the room
+    /// does not start: the socket is told it is alone and listens. False
+    /// when the seed was malformed.
+    fn seed(&mut self, socket: Socket, seed: &[u8]) -> bool {
+        match &mut self.phase {
+            Phase::Idle => {
+                socket.send(&Authority::alone());
+                if !self.listeners.iter().any(|l| l.conn == socket.conn) {
+                    self.listeners.push(socket);
+                }
+                true
+            }
+            Phase::Live(s) => {
+                self.listeners.retain(|l| l.conn != socket.conn);
+                s.connect(socket, seed)
+            }
+            Phase::Ringing { .. } => {
+                let Ok(Start { room, client, step }) = Authority::start(seed) else {
+                    warn!(
+                        room = self.name.as_str(),
+                        conn = socket.conn,
+                        "malformed seed"
+                    );
+                    return false;
+                };
+                let Phase::Ringing { parked, .. } = std::mem::replace(&mut self.phase, Phase::Idle)
+                else {
+                    unreachable!("matched above");
+                };
+                info!(
+                    room = self.name.as_str(),
+                    conn = socket.conn,
+                    "session started from a seed"
+                );
+                self.listeners.retain(|l| l.conn != socket.conn);
+                let mut s = Session::new(room);
+                s.add(client, socket);
+                s.perform(step);
+                for p in parked {
+                    let joined = s.connect(p.socket, &p.first);
+                    let _ = p.reply.send(if joined { Ok(()) } else { Err(()) });
+                }
+                for l in &self.listeners {
+                    l.send(&Authority::ring());
+                }
+                self.go_live(s);
+                true
+            }
+        }
+    }
+
+    fn go_live(&mut self, mut s: Session) {
+        s.thin();
+        self.rooms.0.sessions.fetch_add(1, Ordering::Relaxed);
+        self.phase = Phase::Live(Box::new(s));
+    }
+
+    fn frame(&mut self, conn: ConnId, bytes: &[u8]) {
+        if let Phase::Live(s) = &mut self.phase
+            && s.conns.contains_key(&conn)
+        {
+            if let Err(why) = s.receive(conn, bytes) {
+                warn!(
+                    room = self.name.as_str(),
+                    conn,
+                    ?why,
+                    "protocol error, closing socket"
+                );
+                self.leave(conn);
+            }
+            return;
+        }
+        if !self.listeners.iter().any(|l| l.conn == conn) {
+            return;
+        }
+        match Authority::opening(bytes) {
+            Ok(Opening::Seed) => {
+                let socket = self.take_listener(conn).expect("checked above");
+                if !self.seed(socket, bytes) {
+                    self.leave(conn);
+                }
+            }
+            // A repeated Listen, or frames a member sent before it was
+            // told it is alone.
+            Ok(Opening::Listen | Opening::Hello) | Err(WireError::Unexpected) => {}
+            Err(why) => {
+                warn!(
+                    room = self.name.as_str(),
+                    conn,
+                    ?why,
+                    "protocol error, closing socket"
+                );
+                self.leave(conn);
+            }
+        }
+    }
+
+    fn take_listener(&mut self, conn: ConnId) -> Option<Socket> {
+        let at = self.listeners.iter().position(|l| l.conn == conn)?;
+        Some(self.listeners.remove(at))
+    }
+
+    fn leave(&mut self, conn: ConnId) {
+        if let Some(s) = self.take_listener(conn) {
+            s.close();
+            info!(room = self.name.as_str(), conn, "listener left");
+            if let Phase::Ringing { rung, .. } = self.phase
+                && rung == conn
+            {
+                let Phase::Ringing { parked, .. } = std::mem::replace(&mut self.phase, Phase::Idle)
+                else {
+                    unreachable!("matched above");
+                };
+                if parked.is_empty() {
+                    self.ring_if_wanted();
+                } else {
+                    self.ring(parked);
+                }
+            }
+            return;
+        }
+        if let Phase::Live(s) = &mut self.phase
+            && let Some(client) = s.conns.remove(&conn)
+        {
+            if let Some(socket) = s.members.remove(&client) {
+                socket.close();
+            }
+            info!(
+                room = self.name.as_str(),
+                conn,
+                client = client.get(),
+                "disconnect"
+            );
+            let step = s.auth.disconnect(client);
+            s.perform(step);
+            s.thin();
+            if s.members.is_empty() {
+                let Phase::Live(s) = std::mem::replace(&mut self.phase, Phase::Idle) else {
+                    unreachable!("matched above");
+                };
+                self.end_session(*s);
+            }
+        }
+    }
+
+    fn legacy(&self) -> Option<Authority> {
+        legacy::restore(&self.rooms.0.config.data.join(self.name.as_str())).unwrap_or_else(|why| {
             warn!(room = self.name.as_str(), %why, "saved room unreadable");
             None
         })
     }
 
-    fn leave(&mut self, conn: ConnId) {
-        let Some(client) = self.conns.remove(&conn) else {
-            return;
-        };
-        self.clients.remove(&client);
-        info!(
-            room = self.name.as_str(),
-            conn,
-            client = client.get(),
-            "disconnect"
-        );
-        if let Some(auth) = &mut self.auth {
-            let step = auth.disconnect(client);
-            self.perform(step);
+    fn close_all(&mut self) {
+        for l in self.listeners.drain(..) {
+            l.close();
+        }
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Idle => {}
+            Phase::Ringing { parked, .. } => {
+                for p in parked {
+                    p.socket.close();
+                }
+            }
+            Phase::Live(s) => {
+                self.rooms.0.sessions.fetch_sub(1, Ordering::Relaxed);
+                for m in s.members.values() {
+                    m.close();
+                }
+            }
+        }
+    }
+}
+
+/// Tells parked hellos that nobody answered.
+fn end(parked: Vec<Parked>) {
+    for p in parked {
+        p.socket.send(&Authority::ended());
+        let _ = p.reply.send(Err(()));
+    }
+}
+
+impl Session {
+    fn new(auth: Authority) -> Session {
+        Session {
+            auth,
+            members: HashMap::new(),
+            conns: HashMap::new(),
+            thinned: None,
+        }
+    }
+
+    /// Welcomes a first frame. False when the room refused it.
+    fn connect(&mut self, socket: Socket, first: &[u8]) -> bool {
+        match self.auth.connect(first) {
+            Ok((client, step)) => {
+                info!(conn = socket.conn, client = client.get(), "connect");
+                self.add(client, socket);
+                self.perform(step);
+                self.thin();
+                true
+            }
+            Err(why) => {
+                warn!(conn = socket.conn, ?why, "rejected first frame");
+                false
+            }
+        }
+    }
+
+    fn add(&mut self, client: ClientId, socket: Socket) {
+        self.conns.insert(socket.conn, client);
+        if let Some(old) = self.members.insert(client, socket) {
+            self.conns.remove(&old.conn);
+            old.close();
+        }
+    }
+
+    fn receive(&mut self, conn: ConnId, bytes: &[u8]) -> Result<(), WireError> {
+        let client = self.conns[&conn];
+        let step = self.auth.receive(client, bytes)?;
+        self.perform(step);
+        Ok(())
+    }
+
+    /// Starts the grace period when one member is left, and stops
+    /// it when a second is back.
+    fn thin(&mut self) {
+        if self.members.len() >= 2 {
+            self.thinned = None;
+        } else {
+            self.thinned.get_or_insert_with(Instant::now);
         }
     }
 
     /// Sends what one step asks. Its log record, if any, is not kept.
     fn perform(&self, step: Step) {
         for (to, frame) in step.send {
-            let bytes = Bytes::copy_from_slice(frame.as_bytes());
-            let send = |s: &Socket| {
-                let _ = s.out.send(Out::Frame(bytes.clone()));
-            };
             match to {
-                To::One(c) => self.clients.get(&c).into_iter().for_each(send),
+                To::One(c) => self
+                    .members
+                    .get(&c)
+                    .into_iter()
+                    .for_each(|s| s.send(&frame)),
                 To::AllExcept(c) => self
-                    .clients
+                    .members
                     .iter()
                     .filter(|(id, _)| **id != c)
-                    .for_each(|(_, s)| send(s)),
+                    .for_each(|(_, s)| s.send(&frame)),
             }
         }
-    }
-
-    fn close_all(&mut self) {
-        for s in self.clients.values() {
-            let _ = s.out.send(Out::Close);
-        }
-        self.clients.clear();
-        self.conns.clear();
     }
 }
 

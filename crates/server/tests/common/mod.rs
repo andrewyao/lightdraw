@@ -44,6 +44,15 @@ pub struct Client {
     pub rep: Replica,
     ws: Option<Ws>,
     pub rejected: Vec<Rejected>,
+    /// The server said the room is down to this client and gone.
+    pub alone: bool,
+}
+
+/// A holder's idle socket: it sent `Listen` and holds `rep` until rung.
+#[derive(Debug)]
+pub struct Bell {
+    pub rep: Replica,
+    ws: Ws,
 }
 
 /// A replica of an empty document, as a browser holds before it shares.
@@ -56,7 +65,7 @@ pub fn local_replica() -> Replica {
 
 /// True if a `Hello` is told the session ended and its socket is closed.
 pub async fn ended(addr: SocketAddr) -> bool {
-    let mut ws = open(addr).await;
+    let mut ws = open(addr, ROOM).await;
     ws.send(binary(&Replica::hello())).await.unwrap();
     let first = next_binary(&mut ws).await;
     let closed = loop {
@@ -69,38 +78,130 @@ pub async fn ended(addr: SocketAddr) -> bool {
     Replica::ended(&first) && closed
 }
 
-impl Client {
-    /// Shares an empty document: starts the session if none is live.
-    pub async fn seed(addr: SocketAddr) -> Client {
-        Client::seed_from(addr, local_replica()).await
+/// A holder of an empty document invites, and a guest opens the link.
+pub async fn pair(addr: SocketAddr) -> (Client, Client) {
+    pair_in(addr, ROOM, local_replica()).await
+}
+
+/// A holder of `rep` invites into `room`, and a guest opens the link.
+pub async fn pair_in(addr: SocketAddr, room: &str, rep: Replica) -> (Client, Client) {
+    let bell = Bell::listen_in(addr, room, rep).await;
+    tokio::join!(bell.answer(), Client::connect_in(addr, room))
+}
+
+impl Bell {
+    pub async fn listen(addr: SocketAddr, rep: Replica) -> Bell {
+        Bell::listen_in(addr, ROOM, rep).await
     }
 
-    /// Shares `rep`'s document: starts the session if none is live, else
-    /// joins it.
-    pub async fn seed_from(addr: SocketAddr, mut rep: Replica) -> Client {
-        let mut ws = open(addr).await;
-        ws.send(binary(&rep.seed())).await.unwrap();
-        let welcome = next_binary(&mut ws).await;
-        let resend = rep.rejoin(&welcome).unwrap();
-        for f in &resend {
-            ws.send(binary(f)).await.unwrap();
+    pub async fn listen_in(addr: SocketAddr, room: &str, rep: Replica) -> Bell {
+        let mut ws = open(addr, room).await;
+        ws.send(binary(&Replica::listen())).await.unwrap();
+        Bell { rep, ws }
+    }
+
+    /// True if the next frame, within `wait`, is a ring.
+    pub async fn rung(&mut self, wait: Duration) -> bool {
+        match tokio::time::timeout(wait, next_binary(&mut self.ws)).await {
+            Ok(f) => Replica::rung(&f),
+            Err(_) => false,
         }
+    }
+
+    /// True if the server closes this socket within a second.
+    pub async fn closed_by_server(&mut self) -> bool {
+        let ended = async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .is_ok()
+    }
+
+    /// Waits for a ring, answers with a seed, and returns once welcomed. A
+    /// seed that reaches a room already gone is told `Alone`; the bell then
+    /// listens again, as a tab does.
+    pub async fn answer(mut self) -> Client {
+        loop {
+            while !Replica::rung(&next_binary(&mut self.ws).await) {}
+            self.offer().await;
+            let reply = next_binary(&mut self.ws).await;
+            if Replica::alone(&reply) {
+                self.ws.send(binary(&Replica::listen())).await.unwrap();
+                continue;
+            }
+            return self.welcomed(&reply).await;
+        }
+    }
+
+    /// Sends a seed without waiting for a ring or a reply.
+    pub async fn offer(&mut self) {
+        self.ws.send(binary(&self.rep.seed())).await.unwrap();
+    }
+
+    /// Seeds, as after a ring, and returns once welcomed.
+    pub async fn seed(mut self) -> Client {
+        self.offer().await;
+        let welcome = next_binary(&mut self.ws).await;
+        self.welcomed(&welcome).await
+    }
+
+    async fn welcomed(mut self, welcome: &[u8]) -> Client {
+        let resend = self.rep.rejoin(welcome).unwrap();
+        for f in &resend {
+            self.ws.send(binary(f)).await.unwrap();
+        }
+        Client::over(self.rep, self.ws)
+    }
+
+    /// The next frame, if one arrives within `wait`.
+    pub async fn next(&mut self, wait: Duration) -> Option<Vec<u8>> {
+        tokio::time::timeout(wait, next_binary(&mut self.ws))
+            .await
+            .ok()
+    }
+}
+
+impl Client {
+    fn over(rep: Replica, ws: Ws) -> Client {
         Client {
             rep,
             ws: Some(ws),
             rejected: Vec::new(),
+            alone: false,
         }
     }
 
     pub async fn connect(addr: SocketAddr) -> Client {
-        let mut ws = open(addr).await;
-        ws.send(binary(&Replica::hello())).await.unwrap();
-        let welcome = next_binary(&mut ws).await;
-        Client {
-            rep: Replica::join(&welcome).unwrap(),
-            ws: Some(ws),
-            rejected: Vec::new(),
+        Client::connect_in(addr, ROOM).await
+    }
+
+    /// Opens a link as a guest. A hello that finds nobody listening yet is
+    /// retried, so a holder's listen racing it does not matter.
+    pub async fn connect_in(addr: SocketAddr, room: &str) -> Client {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ws = open(addr, room).await;
+            ws.send(binary(&Replica::hello())).await.unwrap();
+            let first = next_binary(&mut ws).await;
+            if !Replica::ended(&first) {
+                return Client::over(Replica::join(&first).unwrap(), ws);
+            }
+            assert!(Instant::now() < deadline, "nobody answered the hello");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// After `Alone`: the socket listens again, holding this replica.
+    pub async fn into_bell(mut self) -> Bell {
+        let mut ws = self.ws.take().expect("connected");
+        ws.send(binary(&Replica::listen())).await.unwrap();
+        Bell { rep: self.rep, ws }
     }
 
     pub fn doc(&self) -> &Doc {
@@ -143,7 +244,7 @@ impl Client {
     /// Reconnects with the same identity and resends what the server has not
     /// settled.
     pub async fn rejoin(&mut self, addr: SocketAddr) {
-        let mut ws = open(addr).await;
+        let mut ws = open(addr, ROOM).await;
         ws.send(binary(&self.rep.hello_again())).await.unwrap();
         let welcome = next_binary(&mut ws).await;
         let resend = self.rep.rejoin(&welcome).unwrap();
@@ -162,6 +263,10 @@ impl Client {
             return false;
         };
         match msg {
+            Some(Ok(Message::Binary(b))) if Replica::alone(&b) => {
+                self.alone = true;
+                true
+            }
             Some(Ok(Message::Binary(b))) => {
                 let update = self.rep.receive(&b).unwrap();
                 self.rejected.extend(update.rejected);
@@ -253,8 +358,8 @@ pub fn set_x(node: NodeId, x: i32) -> Vec<Change> {
     vec![Change::set(node, Attr::X(Cell(x)))]
 }
 
-async fn open(addr: SocketAddr) -> Ws {
-    connect_async(url(addr, ROOM)).await.unwrap().0
+async fn open(addr: SocketAddr, room: &str) -> Ws {
+    connect_async(url(addr, room)).await.unwrap().0
 }
 
 fn binary(f: &Frame) -> Message {

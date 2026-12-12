@@ -32,8 +32,10 @@ pub struct Config {
     /// Rooms saved by older servers. Read, never written.
     pub data: PathBuf,
     pub dist: PathBuf,
-    /// How long a session outlives its last socket.
+    /// How long a room down to one member lasts.
     pub grace: Duration,
+    /// How long an invitee waits for the holder's tab to answer.
+    pub ring: Duration,
 }
 
 impl Config {
@@ -41,7 +43,8 @@ impl Config {
         Config {
             data,
             dist,
-            grace: Duration::from_secs(60),
+            grace: Duration::from_secs(5),
+            ring: Duration::from_secs(10),
         }
     }
 }
@@ -61,6 +64,7 @@ impl Server {
         let rooms = Rooms::new(room::Config {
             data: config.data,
             grace: config.grace,
+            ring: config.ring,
         });
         let app = Router::new()
             .route("/ws/{room}", get(upgrade))
@@ -117,7 +121,7 @@ async fn upgrade(room: RoomName, State(rooms): State<Rooms>, ws: WebSocketUpgrad
     ws.on_upgrade(move |socket| serve_socket(socket, room, rooms))
 }
 
-/// Pumps one socket. Its first binary frame is a hello or a seed. Any text
+/// Pumps one socket. Its first binary frame is a listen, a hello, or a seed. Any text
 /// frame or protocol error closes this socket only.
 async fn serve_socket(socket: WebSocket, room: RoomName, rooms: Rooms) {
     let (mut sink, mut stream) = socket.split();
