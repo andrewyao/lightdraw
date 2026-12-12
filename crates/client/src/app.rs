@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use client::camera::{Layout, view_label};
 use client::components;
-use client::documents::{self, Documents, Entry};
+use client::documents::{self, Documents, Entry, Home};
 use client::elevation::Lift;
 use client::interaction::{Button, Event, Key, Mode, Tool};
 use client::look::{self, FIELDS};
@@ -211,7 +211,8 @@ pub fn Root() -> impl IntoView {
             let label = docs
                 .get(&id)
                 .map_or_else(|| id.clone(), |e| e.label().to_owned());
-            view! { <App id label/> }.into_any()
+            let home = docs.home(&id);
+            view! { <App id label home/> }.into_any()
         }
     }
 }
@@ -371,9 +372,9 @@ fn DocumentName(id: String, label: String) -> impl IntoView {
 }
 
 #[component]
-fn App(id: String, label: String) -> impl IntoView {
+fn App(id: String, label: String, home: Home) -> impl IntoView {
     let ui = Ui::new(editor::load_look());
-    let sh: Shared = Rc::new(RefCell::new(Editor::new(ui, id.clone())));
+    let sh: Shared = Rc::new(RefCell::new(Editor::new(ui, id.clone(), home)));
     let sv: Sv = StoredValue::new_local(sh);
     let canvas = NodeRef::<html::Canvas>::new();
     let overlay = NodeRef::<html::Div>::new();
@@ -410,7 +411,7 @@ fn App(id: String, label: String) -> impl IntoView {
                 Err(e) => ui.gpu.set(format!("GPU unavailable: {e}")),
             }
         });
-        editor::connect(&sh);
+        editor::open(&sh);
         debug::install(&sh);
         editor::animate(sh);
     });
@@ -421,9 +422,24 @@ fn App(id: String, label: String) -> impl IntoView {
             sv.with_value(|sh| sh.borrow_mut().space = false);
         }
     });
+    // A hidden page may never draw another frame, so the debounced save
+    // would not run.
+    let hidden = window_event_listener_untyped("visibilitychange", move |_| {
+        let hidden = web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| d.hidden());
+        if hidden {
+            sv.with_value(|sh| editor::save(sh, None));
+        }
+    });
+    let leaving = window_event_listener_untyped("pagehide", move |_| {
+        sv.with_value(|sh| editor::save(sh, None));
+    });
     on_cleanup(move || {
         keys.remove();
         keys_up.remove();
+        hidden.remove();
+        leaving.remove();
     });
 
     Effect::new(move |_| editor::save_look(&ui.holo.get()));

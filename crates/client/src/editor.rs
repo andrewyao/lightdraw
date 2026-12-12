@@ -1,5 +1,5 @@
 //! The wasm glue: one `Editor` owns the replica, the engine scene, the
-//! cameras and pane layout, the reducer state, and the GPU. DOM handlers and the socket reach
+//! cameras and pane layout, the reducer state, and the GPU. DOM handlers, the socket, and storage reach
 //! it through `Shared`. Signals hold only plain copies, refreshed by `sync`
 //! after every mutation, so no borrow is held while Leptos reacts.
 
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use client::camera::{Cameras, Layout, Sight};
 use client::components::{self, Source};
-use client::documents::{self, Documents};
+use client::documents::{self, Documents, Home};
 use client::elevation::{self, Lift};
 use client::floors::Floors;
 use client::history::History;
@@ -24,9 +24,11 @@ use doc::{Change, Dirty, Doc, NodeId, Point3, Presence, WorkPlane};
 use engine::{Camera, Gpu, HoloParams, Scene, View};
 use glam::DVec3;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use web_sys::{Element, HtmlCanvasElement};
 
 use crate::collab::{self, Collab, Got, Socket};
+use crate::store::Store;
 
 pub type Shared = Rc<RefCell<Editor>>;
 
@@ -141,14 +143,14 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(ui: Ui, room: String) -> Editor {
+    pub fn new(ui: Ui, room: String, home: Home) -> Editor {
         let cams = Cameras::new(Camera {
             target: DVec3::new(4.0, 4.0, 0.0),
             ..Camera::default()
         });
         Editor {
             ui,
-            collab: Collab::new(room),
+            collab: Collab::new(room, home),
             page: None,
             scene: Scene::default(),
             cams,
@@ -354,13 +356,25 @@ impl Editor {
         }
     }
 
+    /// The replica was built or rebuilt.
+    fn welcomed(&mut self) {
+        self.changed(Dirty::All);
+        self.ensure_page();
+        self.sent = None;
+    }
+
+    /// A browser document's stored snapshot, or why it could not be read.
+    fn hosted(&mut self, loaded: Result<(Store, Option<Vec<u8>>), &'static str>) {
+        if self.collab.host(loaded) {
+            self.welcomed();
+        }
+    }
+
     /// One server frame. False when the socket must be dropped.
     fn on_frame(&mut self, bytes: &[u8]) -> bool {
         match self.collab.receive(bytes) {
             Ok(Got::Welcome) => {
-                self.changed(Dirty::All);
-                self.ensure_page();
-                self.sent = None;
+                self.welcomed();
                 true
             }
             Ok(Got::Update(u)) => {
@@ -832,12 +846,7 @@ fn resize_cursor(
 pub fn sync(sh: &Shared) {
     let (ui, status, peers, rev, tool, selected, text, floor, layout, flat, styled, height) = {
         let ed = sh.borrow();
-        let status = match (ed.collab.online(), ed.collab.replica()) {
-            _ if ed.collab.outdated() => "a newer version is out: reload the page".to_string(),
-            (true, _) => "online".to_string(),
-            (false, None) => "connecting".into(),
-            (false, Some(_)) => "offline, reconnecting".into(),
-        };
+        let status = ed.collab.status();
         let me = ed.collab.replica().map(|r| r.client().get());
         let mut peers: Vec<Peer> = ed
             .collab
@@ -900,8 +909,57 @@ pub fn sync(sh: &Shared) {
     set(ui.elevation, height);
 }
 
+/// Opens the document where it lives: IndexedDB for a browser document, the
+/// server's room for a server document.
+pub fn open(sh: &Shared) {
+    let home = sh.borrow().collab.home();
+    match home {
+        Home::Browser => host(sh),
+        Home::Server => connect(sh),
+    }
+}
+
+fn host(sh: &Shared) {
+    let sh = sh.clone();
+    spawn_local(async move {
+        let id = sh.borrow().collab.room.clone();
+        let loaded = load(&id).await;
+        sh.borrow_mut().hosted(loaded);
+        sync(&sh);
+    });
+}
+
+async fn load(id: &str) -> Result<(Store, Option<Vec<u8>>), &'static str> {
+    let store = Store::open().await.map_err(|e| {
+        leptos::logging::warn!("IndexedDB unavailable: {e:?}");
+        "this browser cannot store documents"
+    })?;
+    let bytes = store.get(id).await.map_err(|e| {
+        leptos::logging::warn!("IndexedDB read failed: {e:?}");
+        "could not read this document"
+    })?;
+    Ok((store, bytes))
+}
+
+/// Writes a browser document once it has been still a moment at `at`, or at
+/// once when `at` is None.
+pub fn save(sh: &Shared, at: Option<f64>) {
+    let Some(write) = sh.borrow_mut().collab.save(at) else {
+        return;
+    };
+    let sh = sh.clone();
+    spawn_local(async move {
+        let done = write.await;
+        if let Err(e) = &done {
+            leptos::logging::warn!("save failed: {e:?}");
+        }
+        sh.borrow_mut().collab.saved(done.is_ok());
+        sync(&sh);
+    });
+}
+
 /// Opens a socket to the room and keeps reopening it with backoff.
-pub fn connect(sh: &Shared) {
+fn connect(sh: &Shared) {
     let url = collab::url(&sh.borrow().collab.room);
     let w: Weak<RefCell<Editor>> = Rc::downgrade(sh);
     let (w1, w2, w3) = (w.clone(), w.clone(), w);
@@ -947,10 +1005,9 @@ fn lost(sh: &Shared) {
 pub fn animate(sh: Shared) {
     fn tick(sh: Shared) {
         request_animation_frame(move || {
-            let now = web_sys::window()
-                .and_then(|w| w.performance())
-                .map_or(0.0, |p| p.now());
+            let now = collab::now();
             sh.borrow_mut().frame(now);
+            save(&sh, Some(now));
             tick(sh);
         });
     }

@@ -1,6 +1,6 @@
 # client
 
-The browser app: Leptos chrome around the engine's canvas, synced through `doc::Replica` over `/ws/{room}`.
+The browser app: Leptos chrome around the engine's canvas. Each document is a `doc::Replica`, settled by a room hosted in the tab for a browser document or by the server over `/ws/{room}` for a server document.
 
 ## Run locally
 
@@ -11,7 +11,7 @@ Build the client, then serve it from the room server. Run both from the reposito
 cargo run -p server
 ```
 
-The server listens on :8080 and serves `crates/client/dist`. Open http://localhost:8080/. A first visit opens a new document named Untitled; click its name, bottom left, to rename it. Later visits show the document list: start a new document, or open one this browser has opened before. The list (ids, local names, last opened) lives in this browser's localStorage; each document's contents live on the server. The URL hash is the document id (`[a-z0-9-]`), so `/#id` is the link to share. Bottom left, Documents goes back to the list and New starts another Untitled document.
+The server listens on :8080 and serves `crates/client/dist`. Open http://localhost:8080/. A first visit opens a new document named Untitled; click its name, bottom left, to rename it. Later visits show the document list: start a new document, or open one this browser has opened before. The list (ids, local names, last opened) lives in this browser's localStorage. A new document is kept in this browser's IndexedDB: it opens, edits, and saves with no server connection, and only this browser can open it. A document opened from a server link (`/#id` for an id this browser did not create) syncs with the server over `/ws/{id}`. The URL hash is the document id (`[a-z0-9-]`). Bottom left, Documents goes back to the list and New starts another Untitled document.
 
 ## Controls
 
