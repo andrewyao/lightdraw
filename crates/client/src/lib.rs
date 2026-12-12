@@ -8,6 +8,7 @@ pub mod elevation;
 pub mod floors;
 pub mod history;
 pub mod interaction;
+pub mod local;
 pub mod look;
 pub mod overlay;
 pub mod style;
