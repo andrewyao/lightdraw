@@ -11,7 +11,7 @@ Build the client, then serve it from the room server. Run both from the reposito
 cargo run -p server
 ```
 
-The server listens on :8080 and serves `crates/client/dist`. Open http://localhost:8080/#room-name in two tabs. The hash names the room (`[a-z0-9-]`, default `lobby`).
+The server listens on :8080 and serves `crates/client/dist`. Open http://localhost:8080/. A first visit opens a new document named Untitled; click its name, bottom left, to rename it. Later visits show the document list: start a new document, or open one this browser has opened before. The list (ids, local names, last opened) lives in this browser's localStorage; each document's contents live on the server. The URL hash is the document id (`[a-z0-9-]`), so `/#id` is the link to share. Bottom left, Documents goes back to the list and New starts another Untitled document.
 
 ## Controls
 

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use client::camera::{Cameras, Layout, Sight};
 use client::components::{self, Source};
+use client::documents::{self, Documents};
 use client::elevation::{self, Lift};
 use client::floors::Floors;
 use client::history::History;
@@ -972,3 +973,35 @@ pub fn save_look(p: &HoloParams) {
 }
 
 const LOOK_KEY: &str = "lightdraw.look";
+
+/// This browser's document list. Any storage failure means an empty one.
+pub fn load_documents() -> Documents {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(DOCUMENTS_KEY).ok().flatten())
+        .map(|t| Documents::from_ron(&t))
+        .unwrap_or_default()
+}
+
+pub fn save_documents(d: &Documents) {
+    if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = s.set_item(DOCUMENTS_KEY, &d.to_ron());
+    }
+}
+
+const DOCUMENTS_KEY: &str = "lightdraw.documents";
+
+/// A fresh document id from the browser's crypto RNG (Math.random if
+/// crypto is unavailable).
+pub fn random_id() -> String {
+    let mut bytes = [0u8; 12];
+    let filled = web_sys::window()
+        .and_then(|w| w.crypto().ok())
+        .is_some_and(|c| c.get_random_values_with_u8_array(&mut bytes).is_ok());
+    if !filled {
+        for b in &mut bytes {
+            *b = (js_sys::Math::random() * 256.0) as u8;
+        }
+    }
+    documents::new_id(bytes)
+}

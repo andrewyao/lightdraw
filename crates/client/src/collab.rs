@@ -12,22 +12,6 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
-/// The room from the URL hash, made to fit the server's `^[a-z0-9-]{1,64}$`.
-pub fn room_from_hash(hash: &str) -> String {
-    let room: String = hash
-        .trim_start_matches('#')
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-        .take(64)
-        .collect();
-    if room.is_empty() {
-        "lobby".into()
-    } else {
-        room
-    }
-}
-
 /// `ws(s)://<this page's host><this page's directory>ws/<room>`, so the app
 /// works under a path prefix such as `/draw/`.
 pub fn url(room: &str) -> String {

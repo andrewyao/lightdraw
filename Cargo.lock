@@ -488,6 +488,7 @@ dependencies = [
  "js-sys",
  "leptos",
  "ron",
+ "serde",
  "wasm-bindgen",
  "web-sys",
  "wgpu",

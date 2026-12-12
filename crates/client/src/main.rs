@@ -12,7 +12,7 @@ mod editor;
 #[cfg(target_arch = "wasm32")]
 fn main() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(app::App);
+    leptos::mount::mount_to_body(app::Root);
 }
 
 // The client only runs in a browser. The host build exists so workspace-wide

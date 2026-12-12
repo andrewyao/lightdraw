@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use client::camera::{Layout, view_label};
 use client::components;
+use client::documents::{self, Documents, Entry};
 use client::elevation::Lift;
 use client::interaction::{Button, Event, Key, Mode, Tool};
 use client::look::{self, FIELDS};
@@ -14,10 +15,9 @@ use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DragEvent, Element, KeyboardEvent, PointerEvent, WheelEvent};
 
-use crate::collab;
 use crate::debug;
 use crate::editor::{self, Editor, Shared, Ui, available, sync};
 
@@ -155,14 +155,225 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
     }
 }
 
+fn now() -> f64 {
+    js_sys::Date::now()
+}
+
+/// Points the hash at a document, or at the list with `""`. The
+/// `hashchange` listener in `Root` reloads into it.
+fn go(id: &str) {
+    if let Some(w) = web_sys::window() {
+        let _ = w.location().set_hash(id);
+    }
+}
+
+/// Adds a document named "Untitled" to this browser's list and returns its id.
+fn create_untitled() -> String {
+    let id = editor::random_id();
+    let mut docs = editor::load_documents();
+    docs.create(&id, UNTITLED, now());
+    editor::save_documents(&docs);
+    id
+}
+
+const UNTITLED: &str = "Untitled";
+
+/// The document the hash names. With no hash: a new Untitled document on a
+/// first visit, else the document list. Every hash change reloads the page
+/// into the new one.
 #[component]
-pub fn App() -> impl IntoView {
+pub fn Root() -> impl IntoView {
     let hash = web_sys::window()
         .and_then(|w| w.location().hash().ok())
         .unwrap_or_default();
-    let room = collab::room_from_hash(&hash);
+    let hash_change = window_event_listener(ev::hashchange, move |_| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().reload();
+        }
+    });
+    on_cleanup(move || hash_change.remove());
+    let id = documents::id_from_hash(&hash).or_else(|| {
+        editor::load_documents().recent().is_empty().then(|| {
+            let id = create_untitled();
+            // Unlike setting the hash, this fires no hashchange, so no reload.
+            if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+                let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("#{id}")));
+            }
+            id
+        })
+    });
+    match id {
+        None => view! { <Picker/> }.into_any(),
+        Some(id) => {
+            let mut docs = editor::load_documents();
+            docs.open(&id, now());
+            editor::save_documents(&docs);
+            let label = docs
+                .get(&id)
+                .map_or_else(|| id.clone(), |e| e.label().to_owned());
+            view! { <App id label/> }.into_any()
+        }
+    }
+}
+
+/// Create a document, or open one this browser has opened before.
+#[component]
+fn Picker() -> impl IntoView {
+    let docs = RwSignal::new(editor::load_documents());
+    let renaming = RwSignal::new(None::<String>);
+    let change = move |f: &dyn Fn(&mut Documents)| {
+        docs.update(|d| f(d));
+        editor::save_documents(&docs.get_untracked());
+    };
+    let row = move |e: Entry| {
+        let id = e.id.clone();
+        let (open_id, rename_id, edit_id, forget_id) =
+            (id.clone(), id.clone(), id.clone(), id.clone());
+        let editing = move || renaming.get().as_deref() == Some(edit_id.as_str());
+        let opened = js_sys::Date::new(&e.opened.into())
+            .to_locale_string("default", &JsValue::UNDEFINED)
+            .as_string()
+            .unwrap_or_default();
+        let label = e.label().to_owned();
+        let name = e.name.clone();
+        view! {
+            <li data-testid="document">
+                <Show
+                    when=editing.clone()
+                    fallback=move || {
+                        let open_id = open_id.clone();
+                        view! {
+                            <button class="open" on:click=move |_| go(&open_id)>
+                                <b>{label.clone()}</b>
+                                <small>{format!("#{} · {}", open_id, opened)}</small>
+                            </button>
+                        }
+                    }
+                >
+                    {
+                        let rename_id = rename_id.clone();
+                        let input = NodeRef::<html::Input>::new();
+                        Effect::new(move |_| {
+                            if let Some(el) = input.get() {
+                                let _ = el.focus();
+                                el.select();
+                            }
+                        });
+                        view! {
+                            <input
+                                node_ref=input
+                                data-testid="rename"
+                                value=name.clone()
+                                on:keydown=move |k: KeyboardEvent| match k.key().as_str() {
+                                    "Enter" => {
+                                        let v = event_target_value(&k);
+                                        change(&|d| d.rename(&rename_id, &v));
+                                        renaming.set(None);
+                                    }
+                                    "Escape" => renaming.set(None),
+                                    _ => {}
+                                }
+                            />
+                        }
+                    }
+                </Show>
+                <button
+                    title="Rename in this browser"
+                    on:click={
+                        let id = id.clone();
+                        move |_| renaming.set(Some(id.clone()))
+                    }
+                >
+                    "Rename"
+                </button>
+                <button
+                    title="Remove from this browser's list. The document itself stays."
+                    on:click=move |_| change(&|d| d.forget(&forget_id))
+                >
+                    "Forget"
+                </button>
+            </li>
+        }
+    };
+    view! {
+        <main class="picker" data-testid="picker">
+            <div class="panel">
+                <h3>"lightdraw"</h3>
+                <button data-testid="create" on:click=move |_| go(&create_untitled())>
+                    "New document"
+                </button>
+                <Show when=move || !docs.with(|d| d.recent().is_empty())>
+                    <h4>"Opened in this browser"</h4>
+                </Show>
+                <ul>{move || docs.with(Documents::recent).into_iter().map(row).collect_view()}</ul>
+            </div>
+        </main>
+    }
+}
+
+/// The open document's name. Click it to rename; Enter or leaving the
+/// field keeps the new name, Escape drops it.
+#[component]
+fn DocumentName(id: String, label: String) -> impl IntoView {
+    let id = StoredValue::new(id);
+    let label = RwSignal::new(label);
+    let editing = RwSignal::new(false);
+    let input = NodeRef::<html::Input>::new();
+    Effect::new(move |_| {
+        if let Some(el) = input.get() {
+            let _ = el.focus();
+            el.select();
+        }
+    });
+    let commit = move |v: String| {
+        if !editing.get_untracked() {
+            return;
+        }
+        editing.set(false);
+        let id = id.get_value();
+        let mut docs = editor::load_documents();
+        docs.rename(&id, &v);
+        editor::save_documents(&docs);
+        if let Some(e) = docs.get(&id) {
+            label.set(e.label().to_owned());
+        }
+    };
+    view! {
+        <Show
+            when=move || editing.get()
+            fallback=move || {
+                view! {
+                    <button
+                        class="name"
+                        data-testid="document-name"
+                        title="Rename"
+                        on:click=move |_| editing.set(true)
+                    >
+                        {move || label.get()}
+                    </button>
+                }
+            }
+        >
+            <input
+                node_ref=input
+                class="name"
+                data-testid="document-rename"
+                value=label.get_untracked()
+                on:keydown=move |k: KeyboardEvent| match k.key().as_str() {
+                    "Enter" => commit(event_target_value(&k)),
+                    "Escape" => editing.set(false),
+                    _ => {}
+                }
+                on:blur=move |e| commit(event_target_value(&e))
+            />
+        </Show>
+    }
+}
+
+#[component]
+fn App(id: String, label: String) -> impl IntoView {
     let ui = Ui::new(editor::load_look());
-    let sh: Shared = Rc::new(RefCell::new(Editor::new(ui, room.clone())));
+    let sh: Shared = Rc::new(RefCell::new(Editor::new(ui, id.clone())));
     let sv: Sv = StoredValue::new_local(sh);
     let canvas = NodeRef::<html::Canvas>::new();
     let overlay = NodeRef::<html::Div>::new();
@@ -210,15 +421,9 @@ pub fn App() -> impl IntoView {
             sv.with_value(|sh| sh.borrow_mut().space = false);
         }
     });
-    let hash_change = window_event_listener(ev::hashchange, move |_| {
-        if let Some(w) = web_sys::window() {
-            let _ = w.location().reload();
-        }
-    });
     on_cleanup(move || {
         keys.remove();
         keys_up.remove();
-        hash_change.remove();
     });
 
     Effect::new(move |_| editor::save_look(&ui.holo.get()));
@@ -289,7 +494,13 @@ pub fn App() -> impl IntoView {
             <ShapePalette sv ui/>
             <aside class="room" data-testid="room">
                 <div>
-                    <b>{format!("#{room}")}</b>
+                    <button data-testid="documents" title="Back to the document list" on:click=move |_| go("")>
+                        "Documents"
+                    </button>
+                    <button data-testid="new-document" title="Start an Untitled document" on:click=move |_| go(&create_untitled())>
+                        "New"
+                    </button>
+                    <DocumentName id=id.clone() label/>
                     " "
                     <span data-testid="status">{move || ui.status.get()}</span>
                     " · "
