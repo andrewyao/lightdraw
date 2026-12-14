@@ -545,6 +545,10 @@ fn App(id: String, label: String, home: Home) -> impl IntoView {
                     }}
                     " · "
                     <span data-testid="gpu-status">{move || ui.gpu.get()}</span>
+                    <span class="perf" data-testid="perf">{move || {
+                        let perf = ui.perf.get();
+                        if perf.is_empty() { perf } else { format!(" · {perf}") }
+                    }}</span>
                 </div>
                 <ul class="peers">
                     {move || {

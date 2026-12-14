@@ -168,6 +168,12 @@ impl Gpu {
         self.queue.present(frame);
     }
 
+    /// Triangles the last `draw` drew across its panes. Zero before the
+    /// first.
+    pub fn triangles(&self) -> u64 {
+        self.renderer.as_ref().map_or(0, Renderer::triangles)
+    }
+
     /// The remote cursors every later `draw` shows, replacing the last set.
     pub fn set_markers(&mut self, markers: &[Marker]) {
         self.renderer().set_markers(markers);

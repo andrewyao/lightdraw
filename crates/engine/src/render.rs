@@ -174,6 +174,8 @@ pub struct Renderer {
     /// One set per pane, so panes of different sizes do not rebuild them
     /// every frame.
     targets: Vec<Targets>,
+    /// Scene triangles drawn since pane 0 of the last frame.
+    triangles: u64,
 }
 
 impl Renderer {
@@ -546,7 +548,15 @@ impl Renderer {
             atlas_group,
             atlas_version: 0,
             targets: Vec::new(),
+            triangles: 0,
         }
+    }
+
+    /// Triangles the last frame drew across its panes: the floor, every
+    /// instanced quad and mesh, and the cursors. The fullscreen bloom and
+    /// composite passes are not counted.
+    pub fn triangles(&self) -> u64 {
+        self.triangles
     }
 
     /// The cursors every later frame draws, replacing the last set.
@@ -607,6 +617,9 @@ impl Renderer {
     ) {
         let list = frame.list;
         let style = frame.style;
+        if slot == 0 {
+            self.triangles = 0;
+        }
         let [x, y, w, h] = output.rect;
         let size = [w.max(1), h.max(1)];
         if self.targets.len() <= slot {
@@ -700,6 +713,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_pipeline(&self.floor);
             pass.draw(0..6, 0..1);
+            let mut triangles = 2;
             match style {
                 Style::Hologram => {
                     // Light adds, so batch order is free: each batch whole.
@@ -711,7 +725,7 @@ impl Renderer {
                         .map(|(batch, r)| (batch, r.clone()))
                         .chain([(Batch::Glyph, 0..list.glyphs.len() as u32)]);
                     for (batch, range) in runs {
-                        self.draw_run(&mut pass, batch, range, false);
+                        triangles += self.draw_run(&mut pass, batch, range, false);
                     }
                 }
                 Style::Flat => {
@@ -723,7 +737,7 @@ impl Renderer {
                             Batch::Glyph => 0,
                         };
                         let range = run.range.start + base..run.range.end + base;
-                        self.draw_run(&mut pass, run.batch, range, true);
+                        triangles += self.draw_run(&mut pass, run.batch, range, true);
                     }
                 }
             }
@@ -731,7 +745,9 @@ impl Renderer {
                 pass.set_pipeline(&self.marker);
                 pass.set_vertex_buffer(0, self.marker_buffer.slice(..));
                 pass.draw(0..6, 0..markers.len() as u32);
+                triangles += 2 * markers.len() as u64;
             }
+            self.triangles += triangles;
         }
 
         let post_pass = |encoder: &mut wgpu::CommandEncoder,
@@ -801,16 +817,18 @@ impl Renderer {
     }
 
     /// One batch's instances in `range`, offset into the shared buffers.
+    /// Returns the triangles drawn.
     fn draw_run(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         batch: Batch,
         range: Range<u32>,
         flat: bool,
-    ) {
+    ) -> u64 {
         if range.is_empty() {
-            return;
+            return 0;
         }
+        let instances = u64::from(range.end - range.start);
         let (face, line, glyph) = if flat {
             (&self.flat.face, &self.flat.line, &self.flat.glyph)
         } else {
@@ -822,7 +840,7 @@ impl Renderer {
                 pass.set_bind_group(1, &self.atlas_group, &[]);
                 pass.set_vertex_buffer(0, self.glyphs.slice(..));
                 pass.draw(0..6, range);
-                return;
+                return 2 * instances;
             }
             Batch::Solid(i) => {
                 pass.set_pipeline(face);
@@ -838,6 +856,7 @@ impl Renderer {
         pass.set_vertex_buffer(1, self.instances.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..mesh.count, 0, range);
+        u64::from(mesh.count / 3) * instances
     }
 
     fn make_targets(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {

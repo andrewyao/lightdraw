@@ -4,6 +4,7 @@
 //! after every mutation, so no borrow is held while Leptos reacts.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -57,6 +58,8 @@ pub struct Ui {
     pub status: RwSignal<String>,
     /// GPU init state, kept apart so connection updates never hide it.
     pub gpu: RwSignal<String>,
+    /// Frames a second and triangles a frame, for the status readout.
+    pub perf: RwSignal<String>,
     pub peers: RwSignal<Vec<Peer>>,
     /// Bumped on every document change.
     pub rev: RwSignal<u64>,
@@ -84,6 +87,7 @@ impl Ui {
         Ui {
             status: RwSignal::new("connecting".into()),
             gpu: RwSignal::new("starting GPU".into()),
+            perf: RwSignal::new(String::new()),
             peers: RwSignal::new(Vec::new()),
             rev: RwSignal::new(0),
             tool: RwSignal::new(Tool::Select),
@@ -141,6 +145,10 @@ pub struct Editor {
     pub composing: bool,
     sent: Option<Presence>,
     sent_at: f64,
+    /// When each draw of the last second happened, oldest first.
+    frames: VecDeque<f64>,
+    /// When `Ui::perf` was last written.
+    perf_at: f64,
     rev: u64,
     empty: Doc,
 }
@@ -178,6 +186,8 @@ impl Editor {
             composing: false,
             sent: None,
             sent_at: 0.0,
+            frames: VecDeque::new(),
+            perf_at: 0.0,
             rev: 0,
             empty: Doc::default(),
         }
@@ -670,6 +680,16 @@ impl Editor {
         }
     }
 
+    /// The status readout, at most once per `PERF_EVERY_MS`.
+    fn perf(&mut self, now_ms: f64) -> Option<String> {
+        let g = self.gpu.as_ref()?;
+        if now_ms - self.perf_at < PERF_EVERY_MS {
+            return None;
+        }
+        self.perf_at = now_ms;
+        Some(perf_line(self.frames.len(), g.triangles()))
+    }
+
     /// One animation frame: fit the canvas, draw, overlay, presence.
     fn frame(&mut self, now_ms: f64) {
         if let Some(c) = &self.canvas {
@@ -705,6 +725,10 @@ impl Editor {
                 .collect();
             g.set_markers(&markers);
             g.draw(&self.scene, &panes, &holo);
+            self.frames.push_back(now_ms);
+            while self.frames.front().is_some_and(|t| now_ms - t > 1000.0) {
+                self.frames.pop_front();
+            }
         }
         if let Some(el) = &self.overlay {
             el.set_inner_html(&self.overlay_html(&panes));
@@ -1068,7 +1092,14 @@ pub fn animate(sh: Shared) {
     fn tick(sh: Shared) {
         request_animation_frame(move || {
             let now = collab::now();
-            sh.borrow_mut().frame(now);
+            let (ui, perf) = {
+                let mut ed = sh.borrow_mut();
+                ed.frame(now);
+                (ed.ui, ed.perf(now))
+            };
+            if let Some(perf) = perf {
+                set(ui.perf, perf);
+            }
             save(&sh, Some(now));
             tick(sh);
         });
@@ -1092,6 +1123,19 @@ pub fn save_look(p: &HoloParams) {
 }
 
 const LOOK_KEY: &str = "lightdraw.look";
+
+/// How often the fps and triangle readout updates.
+const PERF_EVERY_MS: f64 = 100.0;
+
+/// `fps` frames a second, drawing `triangles` each, as the status shows it.
+fn perf_line(fps: usize, triangles: u64) -> String {
+    let tris = match triangles {
+        0..1_000 => triangles.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", triangles as f64 / 1e3),
+        _ => format!("{:.2}M", triangles as f64 / 1e6),
+    };
+    format!("{fps} fps · {tris} triangles")
+}
 
 /// This browser's document list. Any storage failure means an empty one.
 pub fn load_documents() -> Documents {

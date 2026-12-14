@@ -94,6 +94,11 @@ impl Offscreen {
         );
     }
 
+    /// Triangles the last frame drew, as `Renderer::triangles` counts them.
+    pub fn triangles(&self) -> u64 {
+        self.renderer.triangles()
+    }
+
     /// Tightly packed RGBA8, top row first. Waits for every submitted frame.
     pub fn read(&self) -> Vec<u8> {
         self.gpu.read_rgba(&self.target)
@@ -273,6 +278,31 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangles_count_the_floor_each_instanced_mesh_and_the_cursors() {
+        let mut off = Offscreen::new([32, 32]).unwrap();
+        let camera = Camera::default();
+        let holo = HoloParams::default();
+        let mut list = DrawList::default();
+        off.draw(&list, &camera, Style::Hologram, &holo);
+        assert_eq!(off.triangles(), 2, "an empty frame draws only the floor");
+
+        let rect = crate::mesh::build(crate::mesh::OUTLINES[0]).indices.len() as u64 / 3;
+        let sphere = crate::mesh::build(crate::mesh::OUTLINES[6]).indices.len() as u64 / 3;
+        list.solids[0] = vec![[0.0; 16]; 3];
+        list.solids[6] = vec![[0.0; 16]; 2];
+        list.lines = vec![[0.0; 16]; 4];
+        off.set_markers(&[Marker {
+            pos: glam::Vec3::ZERO,
+            color: doc::Rgba([255; 4]),
+        }]);
+        let want = 2 + 3 * rect + 2 * sphere + 4 * rect + 2;
+        off.draw(&list, &camera, Style::Hologram, &holo);
+        assert_eq!(off.triangles(), want);
+        off.draw(&list, &camera, Style::Hologram, &holo);
+        assert_eq!(off.triangles(), want, "each frame starts the count over");
+    }
 
     #[test]
     fn a_cleared_odd_sized_target_reads_back_its_color() {
