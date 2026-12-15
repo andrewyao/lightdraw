@@ -899,7 +899,7 @@ fn Library(sv: Sv, ui: Ui) -> impl IntoView {
             </button>
             <h4>"Built-in"</h4>
             <ul>{builtins}</ul>
-            <h4>"In this room"</h4>
+            <h4>"In this document"</h4>
             <ul>{room}</ul>
         </section>
     }
