@@ -1,0 +1,10 @@
+{
+  "title": "LightDraw",
+  "built": "November 2026",
+  "description": "A shared 3D whiteboard. Draw, extrude and connect shapes in 3D with others in real time, then present it as a glowing hologram.",
+  "github": "https://github.com/andrewyao/lightdraw",
+  "open": {
+    "href": "/draw/",
+    "label": "Open lightdraw"
+  }
+}
