@@ -500,7 +500,7 @@ name = "cloudflare"
 version = "0.0.0"
 dependencies = [
  "doc",
- "futures",
+ "serde",
  "wasm-bindgen",
  "worker",
 ]

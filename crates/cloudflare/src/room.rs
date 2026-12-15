@@ -1,27 +1,40 @@
 //! One lightdraw room: the Cloudflare port of `crates/server`'s room task.
 //!
-//! The object holds a document only while a session is live. A `Seed`
-//! starts the session; a `Hello` with no session live is told it ended.
-//! After the last socket leaves, an alarm ends the session `GRACE` later
-//! unless someone joined meanwhile. If the runtime evicts the object first,
-//! the session simply ended sooner. Nothing is written to storage. A room
-//! that older versions saved in the object's SQLite is read, as if seeded,
-//! when a `Hello` finds no session.
+//! The object holds a document only while two or more people are in it.
+//! Every socket is accepted with the hibernation API, so a holder's idle
+//! doorbell costs nothing: with only doorbells open the object may leave
+//! memory, and the next message wakes it. What a socket is (new, listening,
+//! a parked `Hello`, or a member) lives in its attachment, which survives
+//! hibernation; the `Authority` lives in memory only while the room is
+//! live, and a pending timer keeps the object in memory meanwhile.
+//!
+//! When a `Hello` arrives, or a second holder listens, the oldest listener
+//! is sent `Ring` and answers with a `Seed` that starts the room; every
+//! other listener is then rung and joins. When the room is down to one
+//! member for `GRACE`, that member is sent `Alone` and listens again. If the
+//! runtime evicts the object anyway, it wakes with members but no
+//! `Authority` and sends each of them `Alone`; the next ring restarts the
+//! room from a holder's copy. Nothing is written to storage. A room that
+//! older versions saved in the object's SQLite is read, as if seeded, when
+//! a `Hello` finds nobody listening.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use doc::{Authority, ClientId, Opening, Start, Step, To};
-use futures::StreamExt;
+use doc::{Authority, ClientId, Frame, Opening, Start, Step, To, WireError};
+use serde::{Deserialize, Serialize};
 use worker::{
-    DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State, Storage,
-    WebSocket, WebSocketPair, WebsocketEvent, console_error, durable_object, wasm_bindgen_futures,
+    Delay, DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State,
+    WebSocket, WebSocketIncomingMessage, WebSocketPair, console_error, durable_object,
+    wasm_bindgen_futures,
 };
 
-/// How long a session outlives its last socket.
-const GRACE: Duration = Duration::from_secs(60);
+/// How long a room down to one member lasts, so a reload does not end it.
+const GRACE: Duration = Duration::from_secs(5);
+/// How long a ring waits for its `Seed`.
+const RING: Duration = Duration::from_secs(10);
 
 pub fn valid(name: &str) -> bool {
     (1..=64).contains(&name.len())
@@ -30,7 +43,25 @@ pub fn valid(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-#[durable_object(alarm)]
+/// A socket's attachment. Orders listeners and survives hibernation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Tag {
+    conn: u64,
+    role: Role,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum Role {
+    /// Accepted; its first frame has not arrived.
+    New,
+    /// A holder's idle socket. It carries no document.
+    Listen,
+    /// A `Hello` waiting for a listener's `Seed`.
+    Parked { hello: Vec<u8> },
+    Member,
+}
+
+#[durable_object]
 pub struct Room {
     shared: Rc<Shared>,
 }
@@ -41,159 +72,435 @@ impl std::fmt::Debug for Room {
     }
 }
 
+struct Shared {
+    state: Rc<State>,
+    sql: SqlStorage,
+    phase: RefCell<Phase>,
+    next_conn: Cell<u64>,
+}
+
+enum Phase {
+    /// No document, and nobody waits for one.
+    Idle,
+    /// `rung`, the oldest listener, was asked for the document at `since`
+    /// (ms since the epoch).
+    Ringing { rung: u64, since: f64 },
+    Live(Box<Live>),
+}
+
+struct Live {
+    auth: Authority,
+    members: HashMap<ClientId, WebSocket>,
+    conns: HashMap<u64, ClientId>,
+    /// Since when one member is left, in ms since the epoch.
+    thinned: Option<f64>,
+}
+
 impl DurableObject for Room {
     fn new(state: State, _env: Env) -> Self {
-        let storage = state.storage();
+        let sql = state.storage().sql();
+        let next_conn = state
+            .get_websockets()
+            .iter()
+            .filter_map(tag)
+            .map(|t| t.conn + 1)
+            .max()
+            .unwrap_or(1);
         Room {
             shared: Rc::new(Shared {
-                sql: storage.sql(),
-                storage,
-                live: RefCell::new(None),
-                next_conn: Cell::new(0),
+                state: Rc::new(state),
+                sql,
+                phase: RefCell::new(Phase::Idle),
+                next_conn: Cell::new(next_conn),
             }),
         }
     }
 
     async fn fetch(&self, _req: Request) -> Result<Response> {
         let pair = WebSocketPair::new()?;
-        pair.server.accept()?;
-        // Recent compatibility dates deliver binary frames as `Blob`, which
-        // Rust cannot read synchronously.
-        worker::js_sys::Reflect::set(
-            pair.server.as_ref(),
-            &"binaryType".into(),
-            &"arraybuffer".into(),
-        )?;
-        wasm_bindgen_futures::spawn_local(serve(self.shared.clone(), pair.server));
+        self.shared.state.accept_web_socket(&pair.server);
+        let conn = self.shared.next_conn.get();
+        self.shared.next_conn.set(conn + 1);
+        set_tag(&pair.server, conn, Role::New);
         Response::from_websocket(pair.client)
     }
 
-    /// The grace period after the last socket left is over. A join since
-    /// then keeps the session.
-    async fn alarm(&self) -> Result<Response> {
-        let mut slot = self.shared.live.borrow_mut();
-        if slot.as_ref().is_some_and(|l| l.clients.is_empty()) {
-            *slot = None;
+    async fn websocket_message(&self, ws: WebSocket, msg: WebSocketIncomingMessage) -> Result<()> {
+        self.shared.recover();
+        match msg {
+            WebSocketIncomingMessage::Binary(bytes) => self.shared.message(&ws, &bytes),
+            WebSocketIncomingMessage::String(_) => self.shared.drop_socket(&ws),
         }
+        self.shared.settle().await
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        self.shared.recover();
+        self.shared.leave(&ws);
+        self.shared.settle().await
+    }
+
+    async fn websocket_error(&self, ws: WebSocket, _error: worker::Error) -> Result<()> {
+        self.shared.recover();
+        self.shared.leave(&ws);
+        self.shared.settle().await
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        self.shared.recover();
+        self.shared.expire();
+        self.shared.settle().await?;
         Response::empty()
     }
 }
 
-/// Identifies one socket. A resumed `ClientId` can move to a new socket, so
-/// sockets are keyed by this, never by client.
-type ConnId = u64;
-
-struct Shared {
-    storage: Storage,
-    sql: SqlStorage,
-    live: RefCell<Option<Live>>,
-    next_conn: Cell<ConnId>,
+fn tag(ws: &WebSocket) -> Option<Tag> {
+    ws.deserialize_attachment().ok().flatten()
 }
 
-struct Live {
-    auth: Authority,
-    clients: HashMap<ClientId, (ConnId, WebSocket)>,
-    conns: HashMap<ConnId, ClientId>,
-}
-
-/// Pumps one socket. Its first binary frame is a hello or a seed. A text
-/// frame or a protocol error closes this socket only.
-async fn serve(shared: Rc<Shared>, ws: WebSocket) {
-    let conn = shared.next_conn.get() + 1;
-    shared.next_conn.set(conn);
-    let Ok(mut events) = ws.events() else { return };
-    let first = match events.next().await {
-        Some(Ok(WebsocketEvent::Message(m))) => m.bytes(),
-        _ => None,
-    };
-    let joined = first.is_some_and(|f| shared.join(conn, &f, &ws));
-    if joined {
-        while let Some(Ok(WebsocketEvent::Message(m))) = events.next().await {
-            match m.bytes() {
-                Some(bytes) if shared.frame(conn, &bytes) => {}
-                _ => break,
-            }
-        }
-        if shared.leave(conn)
-            && let Err(why) = shared.storage.set_alarm(GRACE).await
-        {
-            console_error!("grace alarm failed, ending the session now: {why}");
-            shared.live.borrow_mut().take();
-        }
+fn set_tag(ws: &WebSocket, conn: u64, role: Role) {
+    if let Err(why) = ws.serialize_attachment(Tag { conn, role }) {
+        console_error!("could not tag socket {conn}: {why}");
     }
+}
+
+fn send(ws: &WebSocket, frame: &Frame) {
+    let _ = ws.send_with_bytes(frame.as_bytes());
+}
+
+fn close(ws: &WebSocket) {
     let _ = ws.close(Some(1000), None::<&str>);
 }
 
+fn now() -> f64 {
+    worker::js_sys::Date::now()
+}
+
 impl Shared {
-    /// False once this socket should close. A `Hello` with no session live
-    /// is sent `Ended` first.
-    fn join(&self, conn: ConnId, first: &[u8], ws: &WebSocket) -> bool {
-        let mut slot = self.live.borrow_mut();
-        let joined = match slot.as_mut() {
-            Some(live) => live.auth.connect(first).ok(),
-            None => match Authority::opening(first) {
-                Err(_) | Ok(Opening::Listen) => None,
-                Ok(Opening::Seed) => Authority::start(first).ok().map(|s| {
-                    let Start { room, client, step } = s;
-                    *slot = Some(Live::new(room));
-                    (client, step)
-                }),
-                Ok(Opening::Hello) => match self.legacy() {
-                    Some(mut auth) => {
-                        let joined = auth.connect(first).ok();
-                        *slot = Some(Live::new(auth));
-                        joined
-                    }
-                    None => {
-                        let _ = ws.send_with_bytes(Authority::ended().as_bytes());
-                        None
-                    }
-                },
-            },
-        };
-        let (Some((client, step)), Some(live)) = (joined, slot.as_mut()) else {
-            return false;
-        };
-        if let Some((old, old_ws)) = live.clients.insert(client, (conn, ws.clone())) {
-            live.conns.remove(&old);
-            let _ = old_ws.close(Some(1000), Some("replaced"));
-        }
-        live.conns.insert(conn, client);
-        live.perform(step);
-        true
+    /// Every open socket with its tag.
+    fn sockets(&self) -> Vec<(WebSocket, Tag)> {
+        self.state
+            .get_websockets()
+            .into_iter()
+            .filter_map(|ws| tag(&ws).map(|t| (ws, t)))
+            .collect()
     }
 
-    /// False once this socket should close.
-    fn frame(&self, conn: ConnId, bytes: &[u8]) -> bool {
-        let mut slot = self.live.borrow_mut();
-        let Some(live) = slot.as_mut() else {
-            return false;
+    /// Listeners, oldest first.
+    fn listeners(&self) -> Vec<(WebSocket, u64)> {
+        let mut l: Vec<_> = self
+            .sockets()
+            .into_iter()
+            .filter(|(_, t)| t.role == Role::Listen)
+            .map(|(ws, t)| (ws, t.conn))
+            .collect();
+        l.sort_by_key(|(_, c)| *c);
+        l
+    }
+
+    fn parked(&self) -> Vec<(WebSocket, u64, Vec<u8>)> {
+        let mut p: Vec<_> = self
+            .sockets()
+            .into_iter()
+            .filter_map(|(ws, t)| match t.role {
+                Role::Parked { hello } => Some((ws, t.conn, hello)),
+                _ => None,
+            })
+            .collect();
+        p.sort_by_key(|(_, c, _)| *c);
+        p
+    }
+
+    /// After the object left memory: members of a room whose document is
+    /// gone are told they are alone, and parked hellos are rung for again.
+    fn recover(&self) {
+        if let Phase::Live(_) = *self.phase.borrow() {
+            return;
+        }
+        for (ws, t) in self.sockets() {
+            if t.role == Role::Member {
+                send(&ws, &Authority::alone());
+                set_tag(&ws, t.conn, Role::Listen);
+            }
+        }
+        if let Phase::Idle = *self.phase.borrow()
+            && !self.parked().is_empty()
+        {
+            self.ring();
+        }
+    }
+
+    fn message(&self, ws: &WebSocket, bytes: &[u8]) {
+        let Some(t) = tag(ws) else {
+            close(ws);
+            return;
+        };
+        match t.role {
+            Role::Member => self.member_frame(ws, t.conn, bytes),
+            Role::Parked { .. } => {}
+            Role::New | Role::Listen => match Authority::opening(bytes) {
+                Ok(Opening::Listen) if t.role == Role::New => self.listen(ws, t.conn),
+                Ok(Opening::Hello) if t.role == Role::New => self.hello(ws, t.conn, bytes),
+                Ok(Opening::Seed) => self.seed(ws, t.conn, bytes),
+                // A repeated Listen, or frames a member sent before it was
+                // told it is alone.
+                Ok(_) | Err(WireError::Unexpected) if t.role == Role::Listen => {}
+                Ok(_) | Err(_) => self.drop_socket(ws),
+            },
+        }
+    }
+
+    fn listen(&self, ws: &WebSocket, conn: u64) {
+        set_tag(ws, conn, Role::Listen);
+        let idle = match *self.phase.borrow() {
+            Phase::Live(_) => {
+                send(ws, &Authority::ring());
+                false
+            }
+            Phase::Ringing { .. } => false,
+            Phase::Idle => true,
+        };
+        // Two holders listening are two people: the older one's document
+        // wins.
+        if idle && self.listeners().len() >= 2 {
+            self.ring();
+        }
+    }
+
+    /// Rings the oldest listener. With none, parked hellos are ended.
+    fn ring(&self) {
+        let Some((oldest, rung)) = self.listeners().into_iter().next() else {
+            self.end_parked();
+            self.phase.replace(Phase::Idle);
+            return;
+        };
+        send(&oldest, &Authority::ring());
+        self.phase.replace(Phase::Ringing { rung, since: now() });
+    }
+
+    fn end_parked(&self) {
+        for (ws, ..) in self.parked() {
+            send(&ws, &Authority::ended());
+            close(&ws);
+        }
+    }
+
+    fn hello(&self, ws: &WebSocket, conn: u64, hello: &[u8]) {
+        let mut phase = self.phase.borrow_mut();
+        match &mut *phase {
+            Phase::Live(live) => {
+                if !live.connect(ws, conn, hello) {
+                    close(ws);
+                }
+            }
+            Phase::Ringing { .. } => set_tag(
+                ws,
+                conn,
+                Role::Parked {
+                    hello: hello.to_vec(),
+                },
+            ),
+            Phase::Idle => {
+                drop(phase);
+                if !self.listeners().is_empty() {
+                    set_tag(
+                        ws,
+                        conn,
+                        Role::Parked {
+                            hello: hello.to_vec(),
+                        },
+                    );
+                    self.ring();
+                    return;
+                }
+                let Some(auth) = self.legacy() else {
+                    send(ws, &Authority::ended());
+                    close(ws);
+                    return;
+                };
+                let mut live = Live::new(auth);
+                if live.connect(ws, conn, hello) {
+                    self.go_live(live);
+                } else {
+                    close(ws);
+                }
+            }
+        }
+    }
+
+    /// A `Seed`. With nobody waiting the room does not start: the socket is
+    /// told it is alone and listens.
+    fn seed(&self, ws: &WebSocket, conn: u64, seed: &[u8]) {
+        let mut phase = self.phase.borrow_mut();
+        match &mut *phase {
+            Phase::Idle => {
+                send(ws, &Authority::alone());
+                set_tag(ws, conn, Role::Listen);
+            }
+            Phase::Live(live) => {
+                let joined = live.connect(ws, conn, seed);
+                drop(phase);
+                if !joined {
+                    self.drop_socket(ws);
+                }
+            }
+            Phase::Ringing { .. } => {
+                drop(phase);
+                let Ok(Start { room, client, step }) = Authority::start(seed) else {
+                    self.drop_socket(ws);
+                    return;
+                };
+                let mut live = Live::new(room);
+                live.add(ws, conn, client);
+                live.perform(step);
+                for (p, c, hello) in self.parked() {
+                    if !live.connect(&p, c, &hello) {
+                        close(&p);
+                    }
+                }
+                for (l, _) in self.listeners() {
+                    send(&l, &Authority::ring());
+                }
+                self.go_live(live);
+            }
+        }
+    }
+
+    fn go_live(&self, mut live: Live) {
+        live.thin();
+        self.phase.replace(Phase::Live(Box::new(live)));
+        self.keep_in_memory();
+    }
+
+    /// A pending timer keeps the runtime from evicting the object, and its
+    /// document with it, while the room is live.
+    fn keep_in_memory(&self) {
+        let state = Rc::clone(&self.state);
+        let live = move || {
+            state
+                .get_websockets()
+                .iter()
+                .any(|ws| tag(ws).is_some_and(|t| t.role == Role::Member))
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            while live() {
+                Delay::from(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    fn member_frame(&self, ws: &WebSocket, conn: u64, bytes: &[u8]) {
+        let mut phase = self.phase.borrow_mut();
+        let Phase::Live(live) = &mut *phase else {
+            return;
         };
         let Some(&client) = live.conns.get(&conn) else {
-            return true;
+            return;
         };
         match live.auth.receive(client, bytes) {
-            Ok(step) => {
-                live.perform(step);
-                true
+            Ok(step) => live.perform(step),
+            Err(_) => {
+                drop(phase);
+                self.drop_socket(ws);
             }
-            Err(_) => false,
         }
     }
 
-    /// True when the session has no sockets left.
-    fn leave(&self, conn: ConnId) -> bool {
-        let mut slot = self.live.borrow_mut();
-        let Some(live) = slot.as_mut() else {
-            return false;
+    /// Closes a socket and forgets it.
+    fn drop_socket(&self, ws: &WebSocket) {
+        close(ws);
+        self.leave(ws);
+    }
+
+    fn leave(&self, ws: &WebSocket) {
+        let Some(t) = tag(ws) else {
+            return;
         };
-        let Some(client) = live.conns.remove(&conn) else {
-            return false;
+        set_tag(ws, t.conn, Role::New);
+        let mut phase = self.phase.borrow_mut();
+        match (&t.role, &mut *phase) {
+            (Role::Listen, Phase::Ringing { rung, .. }) if *rung == t.conn => {
+                drop(phase);
+                self.phase.replace(Phase::Idle);
+                if !self.parked().is_empty() || self.listeners().len() >= 2 {
+                    self.ring();
+                }
+            }
+            (Role::Member, Phase::Live(live)) => {
+                let Some(client) = live.conns.remove(&t.conn) else {
+                    return;
+                };
+                live.members.remove(&client);
+                let step = live.auth.disconnect(client);
+                live.perform(step);
+                live.thin();
+                if live.members.is_empty() {
+                    drop(phase);
+                    self.end_session();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Drops the document. The member left, if any, listens again.
+    fn end_session(&self) {
+        if let Phase::Live(live) = self.phase.replace(Phase::Idle) {
+            for ws in live.members.values() {
+                send(ws, &Authority::alone());
+                if let Some(t) = tag(ws) {
+                    set_tag(ws, t.conn, Role::Listen);
+                }
+            }
+        }
+    }
+
+    /// Runs a deadline that has passed.
+    fn expire(&self) {
+        let due = self.deadline().is_some_and(|at| at <= now());
+        if !due {
+            return;
+        }
+        let rung = match &*self.phase.borrow() {
+            Phase::Ringing { rung, .. } => Some(*rung),
+            _ => None,
         };
-        live.clients.remove(&client);
-        let step = live.auth.disconnect(client);
-        live.perform(step);
-        live.clients.is_empty()
+        match rung {
+            Some(rung) => {
+                self.end_parked();
+                if let Some((ws, _)) = self.listeners().into_iter().find(|(_, c)| *c == rung) {
+                    self.drop_socket(&ws);
+                }
+                self.phase.replace(Phase::Idle);
+                if self.listeners().len() >= 2 {
+                    self.ring();
+                }
+            }
+            None => self.end_session(),
+        }
+    }
+
+    fn deadline(&self) -> Option<f64> {
+        match &*self.phase.borrow() {
+            Phase::Idle => None,
+            Phase::Ringing { since, .. } => Some(since + RING.as_millis() as f64),
+            Phase::Live(live) => live.thinned.map(|t| t + GRACE.as_millis() as f64),
+        }
+    }
+
+    /// Points the alarm at the next deadline.
+    async fn settle(&self) -> Result<()> {
+        let storage = self.state.storage();
+        match self.deadline() {
+            Some(at) => storage.set_alarm((at - now()).max(0.0) as i64).await,
+            None => storage.delete_alarm().await,
+        }
     }
 
     /// The room older versions saved here, if any. Unreadable means none.
@@ -242,29 +549,55 @@ impl Live {
     fn new(auth: Authority) -> Live {
         Live {
             auth,
-            clients: HashMap::new(),
+            members: HashMap::new(),
             conns: HashMap::new(),
+            thinned: None,
+        }
+    }
+
+    /// Welcomes a first frame. False when the room refused it.
+    fn connect(&mut self, ws: &WebSocket, conn: u64, first: &[u8]) -> bool {
+        let Ok((client, step)) = self.auth.connect(first) else {
+            return false;
+        };
+        self.add(ws, conn, client);
+        self.perform(step);
+        self.thin();
+        true
+    }
+
+    fn add(&mut self, ws: &WebSocket, conn: u64, client: ClientId) {
+        set_tag(ws, conn, Role::Member);
+        self.conns.insert(conn, client);
+        if let Some(old) = self.members.insert(client, ws.clone()) {
+            if let Some(t) = tag(&old) {
+                self.conns.remove(&t.conn);
+                set_tag(&old, t.conn, Role::New);
+            }
+            let _ = old.close(Some(1000), Some("replaced"));
+        }
+    }
+
+    /// Starts the grace period when one member is left, and stops it when
+    /// a second is back.
+    fn thin(&mut self) {
+        if self.members.len() >= 2 {
+            self.thinned = None;
+        } else if self.thinned.is_none() {
+            self.thinned = Some(now());
         }
     }
 
     /// Sends what one step asks. Its log record, if any, is not kept.
     fn perform(&self, step: Step) {
         for (to, frame) in step.send {
-            let bytes = frame.as_bytes();
-            let send = |ws: &WebSocket| {
-                let _ = ws.send_with_bytes(bytes);
-            };
             match to {
-                To::One(c) => self
-                    .clients
-                    .get(&c)
-                    .into_iter()
-                    .for_each(|(_, ws)| send(ws)),
+                To::One(c) => self.members.get(&c).into_iter().for_each(|ws| send(ws, &frame)),
                 To::AllExcept(c) => self
-                    .clients
+                    .members
                     .iter()
                     .filter(|(id, _)| **id != c)
-                    .for_each(|(_, (_, ws))| send(ws)),
+                    .for_each(|(_, ws)| send(ws, &frame)),
             }
         }
     }
