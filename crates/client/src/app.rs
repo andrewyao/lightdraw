@@ -174,6 +174,7 @@ fn create_untitled() -> String {
     let mut docs = editor::load_documents();
     docs.create(&id, UNTITLED, now());
     editor::save_documents(&docs);
+    crate::usage::track("document_created");
     id
 }
 
@@ -209,6 +210,7 @@ pub fn Root() -> impl IntoView {
             let mut docs = editor::load_documents();
             docs.open(&id, now());
             editor::save_documents(&docs);
+            crate::usage::track("session_started");
             let label = docs
                 .get(&id)
                 .map_or_else(|| id.clone(), |e| e.label().to_owned());

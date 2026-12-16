@@ -10,6 +10,8 @@ mod debug;
 mod editor;
 #[cfg(target_arch = "wasm32")]
 mod store;
+#[cfg(target_arch = "wasm32")]
+mod usage;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
