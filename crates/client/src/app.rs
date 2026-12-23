@@ -464,6 +464,8 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
     let overlay = NodeRef::<html::Div>::new();
     let started = StoredValue::new(false);
     let creating = RwSignal::new(false);
+    // A narrow screen folds the document's actions behind a button.
+    let menu = RwSignal::new(false);
 
     Effect::new(move |_| {
         let (Some(el), Some(ov)) = (canvas.get(), overlay.get()) else {
@@ -542,12 +544,14 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
 
     view! {
         <main class="app">
+            <div class="viewport">
             <canvas
                 node_ref=canvas
                 class="stage"
                 on:pointerdown=move |e: PointerEvent| {
                     e.prevent_default();
                     blur_focus();
+                    menu.set(false);
                     if let Some(t) = e.target().and_then(|t| t.dyn_into::<Element>().ok()) {
                         let _ = t.set_pointer_capture(e.pointer_id());
                     }
@@ -629,19 +633,39 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
             <div node_ref=overlay class="overlay"></div>
             <PaneButtons sv ui/>
             <TextEditor sv ui/>
-            <Toolbar sv ui/>
-            <ShapePalette sv ui/>
+            </div>
+            <div class="tools">
+                <Toolbar sv ui/>
+                <ShapePalette sv ui/>
+            </div>
             <aside class="room" data-testid="room">
-                <div>
+                <div class="bar">
                     <button data-testid="documents" title="Back to the document list" on:click=move |_| go("")>
                         "Documents"
                     </button>
-                    <button data-testid="new-document" title="Start a new document" on:click=move |_| creating.set(true)>
+                    <DocumentName id=id.clone() label/>
+                    <span class="status" data-testid="status">{move || ui.status.get()}</span>
+                    <button
+                        class="more"
+                        data-testid="more"
+                        aria-label="More"
+                        aria-expanded=move || menu.get().to_string()
+                        on:click=move |_| menu.update(|m| *m = !*m)
+                    >
+                        "\u{22ef}"
+                    </button>
+                </div>
+                <div class="extra" class:open=move || menu.get()>
+                    <button
+                        data-testid="new-document"
+                        title="Start a new document"
+                        on:click=move |_| {
+                            menu.set(false);
+                            creating.set(true);
+                        }
+                    >
                         "New"
                     </button>
-                    <DocumentName id=id.clone() label/>
-                    " "
-                    <span data-testid="status">{move || ui.status.get()}</span>
                     {move || match ui.invite.get() {
                         Some(Invite::Start) => view! {
                             <button
@@ -674,13 +698,13 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                     >
                         "Export"
                     </button>
-                    " · "
-                    <span data-testid="gpu-status">{move || ui.gpu.get()}</span>
-                    <span class="perf" data-testid="perf">{move || {
-                        let perf = ui.perf.get();
-                        if perf.is_empty() { perf } else { format!(" · {perf}") }
-                    }}</span>
-                </div>
+                    <span class="stats">
+                        <span data-testid="gpu-status">{move || ui.gpu.get()}</span>
+                        <span class="perf" data-testid="perf">{move || {
+                            let perf = ui.perf.get();
+                            if perf.is_empty() { perf } else { format!(" · {perf}") }
+                        }}</span>
+                    </span>
                 <ul class="peers">
                     {move || {
                         ui.peers
@@ -701,6 +725,7 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                             .collect_view()
                     }}
                 </ul>
+                </div>
             </aside>
             <Show when=move || ui.library.get()>
                 <Library sv ui/>
@@ -1040,6 +1065,23 @@ fn TextEditor(sv: Sv, ui: Ui) -> impl IntoView {
     }
 }
 
+/// A panel's title, with a close button.
+#[component]
+fn PanelHead(title: &'static str, open: RwSignal<bool>) -> impl IntoView {
+    view! {
+        <div class="head">
+            <h3>{title}</h3>
+            <button
+                class="close"
+                aria-label=format!("Close {title}")
+                on:click=move |_| open.set(false)
+            >
+                "\u{00d7}"
+            </button>
+        </div>
+    }
+}
+
 #[component]
 fn Library(sv: Sv, ui: Ui) -> impl IntoView {
     let item = move |key: String, name: String| {
@@ -1090,7 +1132,7 @@ fn Library(sv: Sv, ui: Ui) -> impl IntoView {
     };
     view! {
         <section class="panel library" data-testid="library">
-            <h3>"Components"</h3>
+            <PanelHead title="Components" open=ui.library/>
             <button disabled=move || ui.selected.get() == 0 on:click=save>
                 "Save selection as component"
             </button>
@@ -1151,12 +1193,23 @@ fn Swatches(
 
 #[component]
 fn StylePanel(sv: Sv, ui: Ui) -> impl IntoView {
+    // A narrow screen shows only the toggle until it is pressed, so a
+    // selection does not cover the canvas.
+    let open = RwSignal::new(false);
     // The Show unmounts the panel after `ui.style` turns None, and a child
     // may re-run in between.
     let now = move || ui.style.get().unwrap_or_default();
     let number = move |e: &leptos::ev::Event| event_target_value(e).parse::<u8>().ok();
     view! {
-        <section class="panel style" data-testid="style">
+        <section class="panel style" class:open=move || open.get() data-testid="style">
+            <button
+                class="toggle"
+                data-testid="style-toggle"
+                aria-expanded=move || open.get().to_string()
+                on:click=move |_| open.update(|o| *o = !*o)
+            >
+                {move || if open.get() { "Style \u{25be}" } else { "Style \u{25b4}" }}
+            </button>
             <Show when=move || ui.elevation.get().is_some()>
             <label class="slider">
                 <span title="Height above the ground, in cells. [ and ] nudge it.">
@@ -1226,7 +1279,7 @@ fn LookLab(ui: Ui) -> impl IntoView {
     };
     view! {
         <section class="panel lab" data-testid="look-lab">
-            <h3>"Look lab"</h3>
+            <PanelHead title="Look lab" open=ui.lab/>
             <div class="presets">
                 {HoloParams::presets()
                     .into_iter()
