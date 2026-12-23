@@ -934,7 +934,9 @@ pub fn available(tool: Tool, layout: Layout) -> bool {
     }
 }
 
-/// CSS pixels: the palette's right edge and the toolbar's bottom edge.
+/// CSS pixels from the canvas's corner: how far the palette reaches in from
+/// its left and the toolbar down from its top. Zero for one that sits
+/// outside the canvas, as both do on a narrow screen.
 fn chrome_edges() -> [f64; 2] {
     let doc = web_sys::window().and_then(|w| w.document());
     let rect = |sel: &str| {
@@ -942,9 +944,13 @@ fn chrome_edges() -> [f64; 2] {
             .and_then(|d| d.query_selector(sel).ok().flatten())
             .map(|e| e.get_bounding_client_rect())
     };
+    let Some(stage) = rect(".stage") else {
+        return [0.0; 2];
+    };
+    let over = |sel: &str| rect(sel).filter(|r| r.top() < stage.bottom() && r.height() > 0.0);
     [
-        rect(".palette").map_or(0.0, |r| r.right()),
-        rect(".toolbar").map_or(0.0, |r| r.bottom()),
+        over(".palette").map_or(0.0, |r| r.right() - stage.left()),
+        over(".toolbar").map_or(0.0, |r| r.bottom() - stage.top()),
     ]
 }
 

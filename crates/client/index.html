@@ -2,15 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>lightdraw</title>
     <link data-trunk rel="rust" data-bin="client" data-wasm-opt="0" />
     <style>
-      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #9ef; font: 13px system-ui, sans-serif; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #9ef; font: 13px system-ui, sans-serif; overscroll-behavior: none; -webkit-text-size-adjust: 100%; }
       .app { position: fixed; inset: 0; }
-      .stage { display: block; width: 100%; height: 100%; touch-action: none; }
+      .viewport { position: absolute; inset: 0; }
+      .stage { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
       .overlay { position: absolute; inset: 0; pointer-events: none; }
-      button { background: rgba(10, 40, 55, 0.85); color: #9ef; border: 1px solid rgba(120, 220, 255, 0.35); border-radius: 4px; padding: 4px 8px; font: inherit; cursor: pointer; }
+      button { touch-action: manipulation; background: rgba(10, 40, 55, 0.85); color: #9ef; border: 1px solid rgba(120, 220, 255, 0.35); border-radius: 4px; padding: 4px 8px; font: inherit; cursor: pointer; }
       button:hover { border-color: rgba(160, 240, 255, 0.8); }
       button.on { background: rgba(40, 160, 200, 0.45); color: #fff; border-color: #7ff; }
       button:disabled { opacity: 0.4; cursor: default; }
@@ -26,6 +27,8 @@
       .palette kbd { position: absolute; right: 2px; bottom: 0; font: inherit; font-size: 8px; opacity: 0.6; }
       .room { position: absolute; left: 12px; bottom: 10px; background: rgba(0, 20, 30, 0.6); padding: 6px 10px; border-radius: 4px; }
       .room button { padding: 1px 6px; margin-right: 4px; }
+      .room .extra { margin-top: 5px; }
+      .room .more { display: none; }
       .room .perf { font-variant-numeric: tabular-nums; }
       .room .name { font-weight: bold; background: none; border: 1px solid transparent; color: inherit; font: inherit; font-weight: bold; }
       .room button.name:hover { border-color: rgba(120, 220, 255, 0.35); }
@@ -59,6 +62,9 @@
       .panel h2 { margin: 0 0 10px; font-size: 18px; }
       .panel h3 { margin: 0 0 8px; font-size: 14px; }
       .panel h4 { margin: 10px 0 4px; font-size: 12px; opacity: 0.7; }
+      .head { display: flex; justify-content: space-between; align-items: flex-start; }
+      .head .close { padding: 0 7px; font-size: 15px; }
+      .style .toggle { display: none; }
       .library { left: 62px; }
       .library ul { list-style: none; margin: 0; padding: 0; }
       .library li { padding: 4px 6px; border-radius: 3px; cursor: grab; }
@@ -74,6 +80,69 @@
       .slider input { width: 90px; }
       .slider output { text-align: right; font-variant-numeric: tabular-nums; }
       .text-edit { position: absolute; box-sizing: border-box; background: rgba(0, 30, 40, 0.8); color: #dff; border: 1px solid #7ff; font: 14px system-ui, sans-serif; resize: none; outline: none; padding: 4px; }
+
+      /* Fingers need bigger targets, and have no keys to hint at. iOS zooms
+         the page when a field under 16px takes focus. */
+      @media (pointer: coarse) {
+        button, .room button, .library li { min-height: 44px; min-width: 44px; padding: 6px 12px; box-sizing: border-box; }
+        .palette button { width: 44px; height: 44px; padding: 0; }
+        .panel.library, .panel.lab { top: 90px; max-height: calc(100% - 110px); }
+        .library { left: 74px; }
+        .library li { display: flex; align-items: center; }
+        input:not([type=range]), textarea.text-edit, .room input.name, .picker input { font-size: 16px; }
+        .swatches .swatch { width: 32px; height: 32px; min-width: 0; min-height: 0; }
+        .slider input[type=range] { height: 32px; }
+        .toolbar kbd, .palette kbd { display: none; }
+        .pane-size { width: 44px; height: 44px; padding: 0; }
+        .pane-size.all { left: calc(50% - 22px); }
+        .pane-size.bottom.right { left: calc(50% + 48px); }
+      }
+
+      /* A phone either way up, or an upright tablet: a bar above the canvas and one below it. */
+      @media (max-width: 760px), (max-height: 500px), (pointer: coarse) and (max-width: 1100px) {
+        .app { display: flex; flex-direction: column; height: 100dvh; bottom: auto; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); box-sizing: border-box; }
+        .viewport { position: relative; inset: auto; order: 2; flex: 1; min-height: 0; }
+
+        .room { position: relative; left: auto; bottom: auto; order: 1; padding: 4px 6px; border-radius: 0; background: #00121a; z-index: 3; }
+        .room .bar { display: flex; align-items: center; gap: 6px; }
+        .room .bar button { margin: 0; flex: none; }
+        .room .bar .name { flex: 1 1 0; min-width: 0; width: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+        .room .status { flex: 0 1 auto; max-width: 38%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; opacity: 0.8; }
+        .room .more { display: block; font-size: 18px; }
+        .room .extra { display: none; position: absolute; top: 100%; right: 0; margin: 0; padding: 8px; min-width: 210px; max-width: 100%; max-height: 70dvh; overflow-y: auto; box-sizing: border-box; background: #00121a; border: 1px solid rgba(120, 220, 255, 0.25); border-radius: 0 0 0 6px; }
+        .room .extra.open { display: flex; flex-direction: column; gap: 6px; }
+        .room .extra button { margin: 0; text-align: left; }
+        .room .confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .room .stats { font-size: 11px; opacity: 0.6; }
+
+        .tools { order: 3; display: flex; align-items: center; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; background: #00121a; z-index: 2; }
+        .tools::-webkit-scrollbar { display: none; }
+        .toolbar { display: contents; }
+        .toolbar .group { flex: none; padding: 4px; border: 0; background: none; }
+        .toolbar .caption { display: none; }
+        .palette { position: static; transform: none; flex: none; flex-direction: row; order: 2; padding: 4px; border: 0; background: none; }
+        .toolbar [data-testid=group-edit] { order: 1; }
+        .toolbar [data-testid=group-connect], .toolbar [data-testid=group-text] { order: 3; }
+        .toolbar [data-testid=group-view], .toolbar [data-testid=group-panels] { order: 4; }
+        .toolbar [data-testid=group-history] { order: 5; position: sticky; right: 0; z-index: 1; margin-left: auto; background: #00121a; box-shadow: -8px 0 8px #00121a; }
+
+        .panel.library, .panel.lab, .panel.style { left: 0; right: 0; top: auto; bottom: calc(env(safe-area-inset-bottom) + 56px); width: auto; max-height: 45dvh; box-sizing: border-box; border-radius: 10px 10px 0 0; z-index: 4; }
+        .panel.style { z-index: 1; padding: 6px 12px; }
+        .panel.style:not(.open) { left: auto; right: 8px; padding: 0; border: 0; background: none; overflow: visible; }
+        .panel.style:not(.open) > :not(.toggle) { display: none; }
+        .style .toggle { display: inline-block; margin: 4px 0; }
+        .style h3 { display: none; }
+        .style .swatches .row { flex-wrap: nowrap; }
+        .style .swatches .swatch { flex: 0 1 32px; width: auto; }
+        .slider { grid-template-columns: 1fr minmax(120px, 2fr) 52px; }
+        .slider input { width: 100%; box-sizing: border-box; }
+
+        .picker { padding: 12px; box-sizing: border-box; place-items: start center; overflow-y: auto; }
+        .picker .panel { width: 100%; max-width: 480px; max-height: none; box-sizing: border-box; }
+        .picker li { flex-wrap: wrap; }
+        .picker .open { flex: 1 0 100%; }
+        .scrim { position: fixed; }
+      }
     </style>
   </head>
   <body></body>
