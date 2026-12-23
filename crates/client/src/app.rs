@@ -8,7 +8,7 @@ use client::dimension;
 use client::documents::{self, Documents, Entry, Home, Remembered};
 use client::elevation::Lift;
 use client::file;
-use client::interaction::{Button, Event, Key, Mode, Tool};
+use client::interaction::{Button, Event, Key, Tool};
 use client::local;
 use client::look::{self, FIELDS};
 use client::style::{self, Edit, INK, MAX_STROKE_PX, PAPER, Swatch};
@@ -44,8 +44,23 @@ fn button_of(e: &PointerEvent) -> Button {
     }
 }
 
+/// Where a canvas event is, in CSS pixels from the canvas's corner.
 fn client(e: &web_sys::MouseEvent) -> [f64; 2] {
-    [f64::from(e.client_x()), f64::from(e.client_y())]
+    let corner = e
+        .target()
+        .and_then(|t| t.dyn_into::<Element>().ok())
+        .map_or([0.0; 2], |el| {
+            let r = el.get_bounding_client_rect();
+            [r.left(), r.top()]
+        });
+    [
+        f64::from(e.client_x()) - corner[0],
+        f64::from(e.client_y()) - corner[1],
+    ]
+}
+
+fn finger(e: &PointerEvent) -> bool {
+    e.pointer_type() == "touch"
 }
 
 fn typing_into(e: &KeyboardEvent) -> bool {
@@ -537,32 +552,58 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                         let _ = t.set_pointer_capture(e.pointer_id());
                     }
                     let b = button_of(&e);
+                    if finger(&e) {
+                        act(sv, |ed| {
+                            let g = ed.touches.down(e.pointer_id(), client(&e));
+                            ed.touch(g);
+                        });
+                        return;
+                    }
                     act(sv, |ed| {
+                        ed.finger = false;
                         let p = ed.pointer(client(&e), e.shift_key());
                         ed.dispatch(Event::Down(b, p));
                     });
                 }
                 on:pointermove=move |e: PointerEvent| {
                     act(sv, |ed| {
+                        if finger(&e) {
+                            let g = ed.touches.moved(e.pointer_id(), client(&e));
+                            ed.touch(g);
+                            return;
+                        }
+                        ed.finger = false;
                         let p = ed.pointer(client(&e), e.shift_key());
                         ed.dispatch(Event::Move(p));
                     });
                 }
                 on:pointerup=move |e: PointerEvent| {
                     act(sv, |ed| {
+                        if finger(&e) {
+                            let g = ed.touches.up(e.pointer_id(), client(&e), e.time_stamp());
+                            ed.touch(g);
+                            return;
+                        }
                         let p = ed.pointer(client(&e), e.shift_key());
                         ed.dispatch(Event::Up(p));
                     });
                 }
-                on:pointercancel=move |_| {
+                on:pointercancel=move |e: PointerEvent| {
                     act(sv, |ed| {
-                        if !matches!(ed.state.mode, Mode::Idle | Mode::EditingText { .. }) {
-                            ed.dispatch(Event::Key(Key::Escape));
+                        if finger(&e) {
+                            let g = ed.touches.cancelled(e.pointer_id());
+                            ed.touch(g);
+                        } else {
+                            ed.cancel();
                         }
                     });
                 }
                 on:dblclick=move |e: web_sys::MouseEvent| {
                     act(sv, |ed| {
+                        // `Touches` finds double taps itself.
+                        if ed.finger {
+                            return;
+                        }
                         let p = ed.pointer(client(&e), e.shift_key());
                         ed.dispatch(Event::DoubleClick(p));
                     });
@@ -832,6 +873,15 @@ fn Toolbar(sv: Sv, ui: Ui) -> impl IntoView {
                         "Redo"
                         <kbd>"⇧⌘Z"</kbd>
                     </button>
+                    <Show when=move || { ui.selected.get() > 0 }>
+                        <button
+                            data-testid="delete"
+                            title="Delete the selection (Delete)"
+                            on:click=key(Key::Delete)
+                        >
+                            "Delete"
+                        </button>
+                    </Show>
                 </div>
             </div>
             <div class="group" data-testid="group-panels">

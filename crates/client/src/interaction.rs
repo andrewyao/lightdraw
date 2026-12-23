@@ -150,6 +150,11 @@ pub enum Event {
         px: [f64; 2],
         delta: f64,
     },
+    /// Two fingers changed their spread: scale the distance by `factor`.
+    Pinch {
+        px: [f64; 2],
+        factor: f64,
+    },
     Key(Key),
     /// The text overlay's whole value changed.
     Text(String),
@@ -322,6 +327,11 @@ pub fn step(state: State, event: Event, tool: Tool, cx: Ctx) -> (State, Vec<Comm
                 factor: (delta * DOLLY_PER_WHEEL).exp(),
                 px,
             }));
+            mode
+        }
+
+        (mode, Event::Pinch { px, factor }) => {
+            out.push(Command::Camera(CamOp::Dolly { factor, px }));
             mode
         }
 

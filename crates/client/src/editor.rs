@@ -23,6 +23,7 @@ use client::interaction::{
 use client::look;
 use client::overlay;
 use client::style::{self, Style};
+use client::touch::{Gesture, Touches};
 use doc::{Change, Dimension, Dirty, Doc, NodeId, Point3, Presence, Profile, WorkPlane};
 use engine::{Camera, Gpu, HoloParams, Scene, View};
 use glam::DVec3;
@@ -137,6 +138,9 @@ pub struct Editor {
     pub canvas: Option<HtmlCanvasElement>,
     pub overlay: Option<Element>,
     pub space: bool,
+    pub touches: Touches,
+    /// The last pointer was a finger, which needs bigger targets.
+    pub finger: bool,
     hover: Option<NodeId>,
     cursor: Option<DVec3>,
     pending_text: Option<String>,
@@ -178,6 +182,8 @@ impl Editor {
             canvas: None,
             overlay: None,
             space: false,
+            touches: Touches::default(),
+            finger: false,
             hover: None,
             cursor: None,
             pending_text: None,
@@ -482,6 +488,39 @@ impl Editor {
         }
     }
 
+    /// Runs what the fingers did. Points are CSS pixels.
+    pub fn touch(&mut self, gestures: Vec<Gesture>) {
+        self.finger = true;
+        for g in gestures {
+            match g {
+                Gesture::Press(button, at) => {
+                    let p = self.pointer(at, false);
+                    self.dispatch(Event::Down(button, p));
+                }
+                Gesture::Move(at) => {
+                    let p = self.pointer(at, false);
+                    self.dispatch(Event::Move(p));
+                }
+                Gesture::Release(at) => {
+                    let p = self.pointer(at, false);
+                    self.dispatch(Event::Up(p));
+                    // No finger rests on what it touched last.
+                    self.hover = None;
+                }
+                Gesture::Zoom { at, factor } => {
+                    let px = self.wheel_at(at);
+                    self.dispatch(Event::Pinch { px, factor });
+                }
+                Gesture::DoubleTap(at) => {
+                    let p = self.pointer(at, false);
+                    self.dispatch(Event::DoubleClick(p));
+                    self.hover = None;
+                }
+                Gesture::Cancel => self.cancel(),
+            }
+        }
+    }
+
     /// Pane-local device pixels for a wheel at `client` (CSS pixels).
     pub fn wheel_at(&mut self, client: [f64; 2]) -> [f64; 2] {
         self.locate([client[0] * self.dpr, client[1] * self.dpr])
@@ -492,29 +531,22 @@ impl Editor {
         let px = self.locate([client[0] * self.dpr, client[1] * self.dpr]);
         let (sight, camera, [.., w, h]) = self.pane();
         let size = [w, h];
+        // CSS pixels to device pixels, wider for a finger.
+        let reach = self.dpr * if self.finger { 2.2 } else { 1.0 };
         let ray = camera.ray(px, size);
         let hit = engine::pick::pick(&self.scene, &ray).or_else(|| {
             let facing = sight.facing()?;
-            overlay::edge_at(&self.scene, &camera, size, px, 6.0 * self.dpr, facing)
+            overlay::edge_at(&self.scene, &camera, size, px, 6.0 * reach, facing)
         });
         let doc = self.doc();
         let gizmo = (self.tool == Tool::Select)
-            .then(|| {
-                overlay::gizmo_at(
-                    doc,
-                    &self.state.selection,
-                    &camera,
-                    size,
-                    px,
-                    10.0 * self.dpr,
-                )
-            })
+            .then(|| overlay::gizmo_at(doc, &self.state.selection, &camera, size, px, 10.0 * reach))
             .flatten();
-        let link = overlay::link_at(&self.scene, &camera, size, px, 6.0 * self.dpr);
+        let link = overlay::link_at(&self.scene, &camera, size, px, 6.0 * reach);
         let handle = (self.tool == Tool::Select)
             .then(|| {
                 let hs = overlay::handles(doc, &self.state.selection, sight);
-                overlay::handle_at(&hs, &camera, size, px, 8.0 * self.dpr)
+                overlay::handle_at(&hs, &camera, size, px, 8.0 * reach)
             })
             .flatten();
         if let Some(c) = &self.canvas {
