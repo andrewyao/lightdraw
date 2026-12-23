@@ -19,11 +19,6 @@
       .toolbar .group { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 3px 6px 5px; border: 1px solid rgba(120, 220, 255, 0.18); border-radius: 6px; background: rgba(0, 18, 26, 0.6); }
       .toolbar .caption { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.55; }
       .toolbar .row { display: flex; gap: 4px; }
-      .toolbar .segmented { display: flex; }
-      .toolbar .segmented > * { border-radius: 0; margin-left: -1px; }
-      .toolbar .segmented > :first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
-      .toolbar .segmented > :last-child { border-radius: 0 4px 4px 0; }
-      .toolbar select { background: rgba(10, 40, 55, 0.85); color: #9ef; border: 1px solid rgba(120, 220, 255, 0.35); font: inherit; padding: 0 4px; cursor: pointer; }
       .toolbar kbd { margin-left: 6px; font: inherit; font-size: 0.8em; opacity: 0.55; }
       .palette { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 4px; padding: 5px; border: 1px solid rgba(120, 220, 255, 0.18); border-radius: 6px; background: rgba(0, 18, 26, 0.6); }
       .palette button { position: relative; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; }
@@ -41,9 +36,25 @@
       .picker ul { list-style: none; margin: 0; padding: 0; }
       .picker li { display: flex; gap: 4px; align-items: center; margin-top: 4px; }
       .picker .open { flex: 1; display: flex; flex-direction: column; align-items: flex-start; text-align: left; }
-      .picker small { opacity: 0.55; font-size: 11px; }
+      .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .card { display: flex; flex-direction: column; gap: 4px; padding: 12px; text-align: left; }
+      .card b { font-size: 18px; }
+      .card small, .picker small { opacity: 0.7; font-size: 11px; }
+      .error { color: #ffb4a8; margin: 8px 0 0; }
+      .scrim { position: absolute; inset: 0; z-index: 10; display: grid; place-items: center; background: rgba(0, 0, 0, 0.55); }
+      .panel.dialog { position: static; width: min(420px, calc(100vw - 56px)); }
+      .dialog > button { margin-top: 10px; }
+      .confirm { color: #ffd9a0; }
+      .pane-size { position: absolute; width: 28px; height: 28px; padding: 0; font-size: 16px; line-height: 1; opacity: 0.75; }
+      .pane-size:hover { opacity: 1; }
+      .pane-size.top { bottom: calc(50% + 6px); }
+      .pane-size.bottom { top: calc(50% + 6px); }
+      .pane-size.left { right: calc(50% + 6px); }
+      .pane-size.right { left: calc(50% + 6px); }
+      .pane-size.all { bottom: 10px; left: calc(50% - 14px); }
       .peers { list-style: none; margin: 4px 0 0; padding: 0; }
       .panel { position: absolute; top: 52px; max-height: calc(100% - 72px); overflow-y: auto; background: rgba(0, 18, 26, 0.88); border: 1px solid rgba(120, 220, 255, 0.25); border-radius: 6px; padding: 8px 12px; width: 260px; }
+      .panel h2 { margin: 0 0 10px; font-size: 18px; }
       .panel h3 { margin: 0 0 8px; font-size: 14px; }
       .panel h4 { margin: 10px 0 4px; font-size: 12px; opacity: 0.7; }
       .library { left: 62px; }

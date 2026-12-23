@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod components;
+pub mod dimension;
 pub mod documents;
 pub mod elevation;
 pub mod floors;

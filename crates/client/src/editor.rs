@@ -9,8 +9,9 @@ use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use client::camera::{Cameras, Layout, Sight};
+use client::camera::{Cameras, Layout, QUAD, Sight};
 use client::components::{self, Source};
+use client::dimension;
 use client::documents::{self, Documents, Home, Remembered};
 use client::elevation::{self, Lift};
 use client::floors::Floors;
@@ -21,7 +22,7 @@ use client::interaction::{
 use client::look;
 use client::overlay;
 use client::style::{self, Style};
-use doc::{Change, Dirty, Doc, NodeId, Point3, Presence, WorkPlane};
+use doc::{Change, Dimension, Dirty, Doc, NodeId, Point3, Presence, Profile, WorkPlane};
 use engine::{Camera, Gpu, HoloParams, Scene, View};
 use glam::DVec3;
 use leptos::prelude::*;
@@ -73,8 +74,8 @@ pub struct Ui {
     pub text: RwSignal<Option<TextBox>>,
     pub floor: RwSignal<Option<i32>>,
     pub layout: RwSignal<Layout>,
-    /// The flat view the 2D layout shows, or would show.
-    pub flat: RwSignal<View>,
+    /// None until the document is loaded.
+    pub dimension: RwSignal<Option<Dimension>>,
     pub holo: RwSignal<HoloParams>,
     pub lab: RwSignal<bool>,
     pub library: RwSignal<bool>,
@@ -97,7 +98,7 @@ impl Ui {
             text: RwSignal::new(None),
             floor: RwSignal::new(None),
             layout: RwSignal::new(Layout::default()),
-            flat: RwSignal::new(View::Top),
+            dimension: RwSignal::new(None),
             holo: RwSignal::new(holo),
             lab: RwSignal::new(false),
             library: RwSignal::new(false),
@@ -120,10 +121,6 @@ pub struct Editor {
     pub scene: Scene,
     pub cams: Cameras,
     pub layout: Layout,
-    /// The flat view M returns to.
-    flat_view: View,
-    /// The layout Q returns to.
-    before_quad: Layout,
     /// Index into `panes()` of the pane under the pointer, held from a press
     /// to its release.
     pub active: usize,
@@ -168,8 +165,6 @@ impl Editor {
             scene: Scene::default(),
             cams,
             layout: Layout::default(),
-            flat_view: View::Top,
-            before_quad: Layout::default(),
             active: 0,
             size: [1, 1],
             dpr: 1.0,
@@ -352,23 +347,44 @@ impl Editor {
         }
         self.page = page;
         let doc = rep.doc();
+        let to = Layout::of(doc.dimension());
+        if to.deep() != self.layout.deep() {
+            if to.deep() {
+                self.cams.orbit_from_flat();
+            }
+            self.layout = to;
+            self.active = 0;
+        }
         self.state.selection.retain(|n| doc.is_live(*n));
         self.rev += 1;
     }
 
     /// An empty room has no page. Create one only then, so two tabs opened
-    /// together converge on ROOT's first child.
+    /// together converge on ROOT's first child. A document older than types
+    /// gets the one its content has. Neither goes on the undo stack.
     fn ensure_page(&mut self) {
         let Some(rep) = self.collab.replica_mut() else {
             return;
         };
-        if rep.doc().children(NodeId::ROOT).next().is_none() {
+        let changes = if rep.doc().children(NodeId::ROOT).next().is_none() {
             let id = rep.new_id();
-            let place = rep.doc().slot(NodeId::ROOT, doc::Position::Last);
-            self.apply(vec![
-                Change::kind(id, doc::Kind::Page),
-                Change::place(id, place),
-            ]);
+            dimension::first_page(rep.doc(), id, Dimension::Two)
+        } else {
+            dimension::stamp(rep.doc()).into_iter().collect()
+        };
+        if !changes.is_empty() {
+            self.apply(changes);
+        }
+    }
+
+    /// Turns a 2D document into a 3D one, for everyone in it and for good:
+    /// it is not an undo step, because the document refuses the way back.
+    pub fn convert(&mut self) {
+        if self.state.mode == Mode::Idle
+            && self.doc().dimension() == Some(Dimension::Two)
+            && let Some(page) = self.page
+        {
+            self.apply(vec![dimension::set(page, Dimension::Three)]);
         }
     }
 
@@ -421,7 +437,13 @@ impl Editor {
                     leptos::logging::warn!("batch rejected: {:?}", r.why);
                     self.history.rejected(r.batch);
                 }
+                let before = self.layout;
                 self.changed(u.dirty);
+                // A peer converted the document under a gesture that was
+                // measured in the old pane.
+                if self.layout != before {
+                    self.cancel();
+                }
                 true
             }
             Err(e) => {
@@ -449,6 +471,13 @@ impl Editor {
                 leptos::logging::warn!("could not keep your version: {e:?}");
             }
         });
+    }
+
+    /// Drops the gesture in progress. Text being typed stays open.
+    pub fn cancel(&mut self) {
+        if !matches!(self.state.mode, Mode::Idle | Mode::EditingText { .. }) {
+            self.dispatch(Event::Key(Key::Escape));
+        }
     }
 
     /// Pane-local device pixels for a wheel at `client` (CSS pixels).
@@ -543,7 +572,7 @@ impl Editor {
     /// Sets or nudges the height of every movable selected node, as one undo
     /// step.
     pub fn lift(&mut self, lift: Lift) {
-        if self.state.mode != Mode::Idle {
+        if self.state.mode != Mode::Idle || !self.layout.deep() {
             return;
         }
         let changes = elevation::changes(self.doc(), &self.state.selection, lift);
@@ -552,56 +581,35 @@ impl Editor {
         }
     }
 
-    /// Switches the pane layout. Only between gestures. Leaving a layout
-    /// with one kind of view, the other kind takes up where it looked.
-    pub fn set_layout(&mut self, to: Layout) {
-        if self.state.mode != Mode::Idle || to == self.layout {
+    /// Fills the canvas with Quad's pane `sight`, or goes back to all four
+    /// when one is filling it. Only between gestures.
+    pub fn enlarge(&mut self, sight: Sight) {
+        let Layout::Quad { enlarged } = self.layout else {
+            return;
+        };
+        if self.state.mode != Mode::Idle {
             return;
         }
-        match self.layout {
-            Layout::Orbit => self.cams.flat_from_orbit(),
-            Layout::Flat(_) if to.has_orbit() => self.cams.orbit_from_flat(),
-            Layout::Flat(_) | Layout::Quad => {}
-        }
-        if let Layout::Flat(v) = to {
-            self.flat_view = v;
-        }
-        if to == Layout::Quad {
-            self.before_quad = self.layout;
-        }
-        self.layout = to;
-        self.active = 0;
-        self.state.plane = self.locked().unwrap_or(GROUND);
-        if !available(self.tool, to) {
+        let (enlarged, active) = match enlarged {
+            None => (Some(sight), 0),
+            Some(was) => (None, QUAD.iter().position(|s| *s == was).unwrap_or(0)),
+        };
+        self.layout = Layout::Quad { enlarged };
+        self.active = active;
+        if !available(self.tool, self.layout) {
             self.tool = Tool::Select;
         }
     }
 
-    /// M: between the 3D view and the last flat view.
-    pub fn toggle_flat(&mut self) {
-        self.set_layout(match self.layout {
-            Layout::Flat(_) => Layout::Orbit,
-            Layout::Orbit | Layout::Quad => Layout::Flat(self.flat_view),
-        });
-    }
-
-    /// Q: into the four-pane layout and back to the one before it.
-    pub fn toggle_quad(&mut self) {
-        self.set_layout(match self.layout {
-            Layout::Quad => self.before_quad,
-            _ => Layout::Quad,
-        });
-    }
-
-    /// A number key: picks the view in the flat layout, and snaps a 3D pane.
-    pub fn view_key(&mut self, v: View) {
-        match self.layout {
-            Layout::Flat(_) => self.set_layout(Layout::Flat(v)),
-            Layout::Orbit | Layout::Quad => self.dispatch(Event::Key(Key::View(v))),
-        }
+    /// Q: enlarges the pane under the pointer, or shrinks the enlarged one.
+    pub fn enlarge_active(&mut self) {
+        self.enlarge(self.pane().0);
     }
 
     pub fn toggle_floors(&mut self) {
+        if !self.layout.deep() {
+            return;
+        }
         self.floors = match self.floors {
             Some(_) => None,
             None => Some(Floors::default()),
@@ -655,7 +663,8 @@ impl Editor {
                 .map(Source::Master),
             _ => None,
         };
-        if let Some(source) = source {
+        let deep = |s: &Source| matches!(s, Source::Builtin(d) if !dimension::flat_def(d));
+        if let Some(source) = source.filter(|s| self.layout.deep() || !deep(s)) {
             let changes = components::place(rep, page, source, at);
             self.submit(changes);
         }
@@ -694,8 +703,8 @@ impl Editor {
     fn presence(&self) -> Presence {
         let point = |v: DVec3| Point3::new(v.x as f32, v.y as f32, v.z as f32);
         let camera = match self.layout {
-            Layout::Flat(v) => self.cams.camera(Sight::Flat(v)),
-            Layout::Orbit | Layout::Quad => self.cams.orbit,
+            Layout::Sheet => self.cams.camera(Sight::Flat(View::Top)),
+            Layout::Quad { .. } => self.cams.orbit,
         };
         Presence {
             cursor: self.cursor.and_then(point),
@@ -805,7 +814,7 @@ impl Editor {
                 v
             })
             .unwrap_or_default();
-        let quad = self.layout == Layout::Quad;
+        let quad = panes.len() > 1;
         let [palette, toolbar] = chrome_edges();
         let mut html = String::new();
         for (sight, camera, [x, y, w, h]) in panes {
@@ -881,9 +890,14 @@ impl Editor {
     }
 }
 
-/// Push/pull only makes sense with depth to pull into.
+/// Push/pull needs a pane with depth to pull into, and a sphere a document
+/// with depth to sit in.
 pub fn available(tool: Tool, layout: Layout) -> bool {
-    tool != Tool::PushPull || layout.has_orbit()
+    match tool {
+        Tool::PushPull => layout.has_orbit(),
+        Tool::Draw(Profile::Sphere) => layout.deep(),
+        _ => true,
+    }
 }
 
 /// CSS pixels: the palette's right edge and the toolbar's bottom edge.
@@ -917,7 +931,7 @@ fn resize_cursor(
 
 /// Copies editor state into the chrome's signals. Call with no borrow held.
 pub fn sync(sh: &Shared) {
-    let (ui, status, peers, rev, tool, selected, text, floor, layout, flat, styled, height) = {
+    let (ui, status, peers, rev, tool, selected, text, floor, layout, dimension, styled, height) = {
         let ed = sh.borrow();
         let status = ed.collab.status();
         let me = ed.collab.replica().map(|r| r.client().get());
@@ -959,13 +973,14 @@ pub fn sync(sh: &Shared) {
             text,
             ed.floors.map(|f| f.level),
             ed.layout,
-            ed.flat_view,
+            ed.doc().dimension(),
             style::styled(ed.doc(), &ed.state.selection)
                 .first()
                 .and_then(|n| style::of(&ed.scene, *n)),
             ed.state
                 .selection
                 .iter()
+                .filter(|_| ed.layout.deep())
                 .find_map(|n| elevation::of(ed.doc(), *n)),
         )
     };
@@ -978,7 +993,7 @@ pub fn sync(sh: &Shared) {
     set(ui.text, text);
     set(ui.floor, floor);
     set(ui.layout, layout);
-    set(ui.flat, flat);
+    set(ui.dimension, dimension);
     set(ui.style, styled);
     set(ui.elevation, height);
     remember(sh);
@@ -1208,6 +1223,26 @@ pub fn save_documents(d: &Documents) {
     if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = s.set_item(DOCUMENTS_KEY, &d.to_ron());
     }
+}
+
+/// Stores `bytes` as a new document named `name` and lists it once they are
+/// durable, since opening it reloads the page. Returns its id.
+pub async fn create(name: &str, bytes: &[u8]) -> Result<String, &'static str> {
+    let failed = |e| {
+        leptos::logging::warn!("could not store a new document: {e:?}");
+        "This browser could not store the document."
+    };
+    let id = random_id();
+    let store = Store::open().await.map_err(failed)?;
+    store
+        .put(&id, bytes)
+        .map_err(failed)?
+        .await
+        .map_err(failed)?;
+    let mut docs = load_documents();
+    docs.create(&id, name, js_sys::Date::now());
+    save_documents(&docs);
+    Ok(id)
 }
 
 const DOCUMENTS_KEY: &str = "lightdraw.documents";
