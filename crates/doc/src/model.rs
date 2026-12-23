@@ -203,6 +203,15 @@ impl Kind {
     }
 }
 
+/// What a document is drawn in. Set on the canvas page. `commit` lets `Two`
+/// become `Three` and refuses the way back.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Dimension {
+    /// A blank sheet seen from the top.
+    Two,
+    Three,
+}
+
 /// A connector end. `Node` is resolved at read time in the connector's own
 /// instance context, so a connector inside a master links sibling parts in
 /// every instance. Moving a shape never writes to a connector.
@@ -311,6 +320,7 @@ registers! {
         To(Endpoint),
         CamEye(Point3),
         CamLook(Point3),
+        Dimension(Dimension),
     }
 }
 
@@ -394,6 +404,7 @@ pub enum PropKey {
 impl PropKey {
     pub const KIND: PropKey = PropKey::Intrinsic(IntrinsicKey::Kind);
     pub const PLACE: PropKey = PropKey::Intrinsic(IntrinsicKey::Place);
+    pub const DIMENSION: PropKey = PropKey::Intrinsic(IntrinsicKey::Dimension);
     pub const COMPONENT: PropKey = PropKey::Intrinsic(IntrinsicKey::Component);
 
     pub(crate) fn moves(&self) -> bool {

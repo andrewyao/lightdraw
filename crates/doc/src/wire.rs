@@ -25,8 +25,9 @@ use crate::replica::{BatchNo, Presence};
 
 /// 2 added `Profile::Triangle` and `Profile::Sphere`. 3 added
 /// `ClientMsg::Seed` and `ServerMsg::Ended`. 4 added `ClientMsg::Listen`,
-/// `ServerMsg::Ring`, and `ServerMsg::Alone`.
-pub(crate) const VERSION: u8 = 4;
+/// `ServerMsg::Ring`, and `ServerMsg::Alone`. 5 added
+/// `Intrinsic::Dimension` and `Reject::DimensionLowered`.
+pub(crate) const VERSION: u8 = 5;
 
 /// One WebSocket binary message. Opaque to shells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,7 +174,7 @@ mod pins {
     //! under the new version.
 
     use super::*;
-    use crate::model::{Axis, Face, Kind, Profile, Tip};
+    use crate::model::{Axis, Dimension, Face, IntrinsicKey, Kind, NodeId, Profile, Tip};
 
     fn profile(p: Profile) -> u8 {
         match p {
@@ -206,6 +207,41 @@ mod pins {
             Face::NegX | Face::PosX | Face::NegY | Face::PosY | Face::NegZ | Face::PosZ => 1,
         };
         t.max(a).max(f)
+    }
+
+    fn intrinsic(k: IntrinsicKey) -> u8 {
+        match k {
+            IntrinsicKey::Kind
+            | IntrinsicKey::Place
+            | IntrinsicKey::Component
+            | IntrinsicKey::From
+            | IntrinsicKey::To
+            | IntrinsicKey::CamEye
+            | IntrinsicKey::CamLook => 1,
+            IntrinsicKey::Dimension => 5,
+        }
+    }
+
+    fn dimension(d: Dimension) -> u8 {
+        match d {
+            Dimension::Two | Dimension::Three => 5,
+        }
+    }
+
+    fn reject(r: &Reject) -> u8 {
+        match r {
+            Reject::WritesRoot
+            | Reject::UnknownNode(_)
+            | Reject::KindChanged(_)
+            | Reject::BadParent { .. }
+            | Reject::Cycle { .. }
+            | Reject::NotAComponent { .. }
+            | Reject::ComponentInUse { .. }
+            | Reject::ComponentCycle { .. }
+            | Reject::OverrideOnNonInstance(_)
+            | Reject::TooLarge => 1,
+            Reject::DimensionLowered(_) => 5,
+        }
     }
 
     fn client(m: &ClientMsg) -> u8 {
@@ -242,6 +278,9 @@ mod pins {
         assert!(profile(Profile::Sphere) <= VERSION);
         assert!(kind(Kind::Instance) <= VERSION);
         assert!(small(Tip::Arrow, Axis::Z, Face::PosZ) <= VERSION);
+        assert!(intrinsic(IntrinsicKey::Dimension) <= VERSION);
+        assert!(dimension(Dimension::Three) <= VERSION);
+        assert!(reject(&Reject::DimensionLowered(NodeId::ROOT)) <= VERSION);
     }
 
     #[test]

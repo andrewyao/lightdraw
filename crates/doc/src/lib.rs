@@ -23,9 +23,9 @@ mod wire;
 pub use authority::{Authority, Corrupt, LogRecord, Opening, Start, Step, To, seed};
 pub use doc::{Dirty, Doc, Position, Reject};
 pub use model::{
-    Attr, AttrKey, Axis, Cell, CellBox, CellVec, Change, ClientId, Endpoint, Extent, Face,
-    FracIndex, Intrinsic, IntrinsicKey, Kind, NodeId, OverridePath, Place, Point3, Profile, Prop,
-    PropKey, Rgba, Tip, Write,
+    Attr, AttrKey, Axis, Cell, CellBox, CellVec, Change, ClientId, Dimension, Endpoint, Extent,
+    Face, FracIndex, Intrinsic, IntrinsicKey, Kind, NodeId, OverridePath, Place, Point3, Profile,
+    Prop, PropKey, Rgba, Tip, Write,
 };
 pub use replica::{BatchNo, Edit, Presence, Presenting, Rejected, Replica, Update, WorkPlane};
 pub use resolve::{
