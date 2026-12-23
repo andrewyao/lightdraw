@@ -14,6 +14,7 @@ use client::components::{self, Source};
 use client::dimension;
 use client::documents::{self, Documents, Home, Remembered};
 use client::elevation::{self, Lift};
+use client::file;
 use client::floors::Floors;
 use client::history::History;
 use client::interaction::{
@@ -27,7 +28,8 @@ use engine::{Camera, Gpu, HoloParams, Scene, View};
 use glam::DVec3;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use web_sys::{Element, HtmlCanvasElement};
+use wasm_bindgen::{JsCast, JsValue};
+use web_sys::{Blob, Element, HtmlAnchorElement, HtmlCanvasElement, Url};
 
 use crate::collab::{self, Collab, Got, Invite, Socket};
 use crate::store::Store;
@@ -1223,6 +1225,43 @@ pub fn save_documents(d: &Documents) {
     if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = s.set_item(DOCUMENTS_KEY, &d.to_ron());
     }
+}
+
+/// Downloads the open document as a `.lightdraw` file.
+pub fn export(sh: &Shared) {
+    let ed = sh.borrow();
+    let Some(rep) = ed.collab.replica() else {
+        return;
+    };
+    let bytes = file::export(rep.doc());
+    let room = &ed.collab.room;
+    let name = load_documents()
+        .get(room)
+        .map_or_else(|| room.clone(), |e| e.label().to_owned());
+    if let Err(e) = download(&file::file_name(&name), &bytes) {
+        leptos::logging::warn!("export failed: {e:?}");
+    }
+}
+
+fn download(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+    let blob = Blob::new_with_u8_array_sequence(&parts)?;
+    let url = Url::create_object_url_with_blob(&blob)?;
+    let document = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or(JsValue::NULL)?;
+    let a: HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
+    a.set_href(&url);
+    a.set_download(name);
+    a.click();
+    // Safari reads the blob after the click returns.
+    set_timeout(
+        move || {
+            let _ = Url::revoke_object_url(&url);
+        },
+        Duration::from_secs(60),
+    );
+    Ok(())
 }
 
 /// Stores `bytes` as a new document named `name` and lists it once they are
