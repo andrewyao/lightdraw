@@ -548,6 +548,9 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
             <canvas
                 node_ref=canvas
                 class="stage"
+                // Chrome aims a finger near the canvas's edge at the button
+                // beside it, unless the canvas listens for clicks too.
+                on:click=|_| ()
                 on:pointerdown=move |e: PointerEvent| {
                     e.prevent_default();
                     blur_focus();

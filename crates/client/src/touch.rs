@@ -59,13 +59,16 @@ fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
 impl Touches {
     pub fn down(&mut self, id: i32, at: [f64; 2]) -> Vec<Gesture> {
         self.fingers.retain(|f| f.0 != id);
-        self.fingers.push((id, at));
-        if self.fingers.len() == 1 {
+        if self.fingers.is_empty() {
+            self.fingers.push((id, at));
             self.phase = Phase::Held;
             return Vec::new();
         }
         self.tap = None;
+        // Before the new finger counts, so the release is where the last
+        // move was.
         let mut out = self.stop();
+        self.fingers.push((id, at));
         out.extend(self.start_many());
         out
     }
@@ -271,7 +274,7 @@ mod tests {
         t.down(2, [90.0, 0.0]);
         assert_eq!(
             t.down(3, [0.0, 90.0]),
-            [Release([30.0, 30.0]), Press(Button::Middle, [30.0, 30.0])]
+            [Release([45.0, 0.0]), Press(Button::Middle, [30.0, 30.0])]
         );
         assert_eq!(
             t.up(3, [0.0, 90.0], 0.0),
