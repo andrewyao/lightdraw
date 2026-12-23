@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Change, Endpoint, FracIndex, Intrinsic, IntrinsicKey, Kind, NodeId, Place, Prop, PropKey, Write,
+    Change, Dimension, Endpoint, FracIndex, Intrinsic, IntrinsicKey, Kind, NodeId, Place, Prop,
+    PropKey, Write,
 };
 
 pub(crate) const MAX_BATCH: usize = 4096;
@@ -65,6 +66,8 @@ pub enum Reject {
     OverrideOnNonInstance(NodeId),
     /// More than `MAX_BATCH` changes, or text over `MAX_TEXT` bytes.
     TooLarge,
+    /// The batch takes a 3D document back to 2D. Found at its page.
+    DimensionLowered(NodeId),
 }
 
 /// Roots whose resolved output may have changed. The engine drops what it
@@ -133,6 +136,19 @@ impl Doc {
     pub fn kind(&self, node: NodeId) -> Option<Kind> {
         match self.prop(node, &PropKey::KIND)? {
             Prop::Intrinsic(Intrinsic::Kind(k)) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// What the document is drawn in: the register on the canvas page,
+    /// ROOT's first child. None for documents older than the register.
+    pub fn dimension(&self) -> Option<Dimension> {
+        self.dimension_of(self.children(NodeId::ROOT).next()?)
+    }
+
+    fn dimension_of(&self, page: NodeId) -> Option<Dimension> {
+        match self.prop(page, &PropKey::DIMENSION)? {
+            Prop::Intrinsic(Intrinsic::Dimension(d)) => Some(*d),
             _ => None,
         }
     }
@@ -449,6 +465,12 @@ impl Doc {
                 }
             }
             _ if kind.is_none() => Err(Reject::UnknownNode(n)),
+            Write::Set(Prop::Intrinsic(Intrinsic::Dimension(Dimension::Two)))
+            | Write::Clear(PropKey::DIMENSION)
+                if self.dimension_of(n) == Some(Dimension::Three) =>
+            {
+                Err(Reject::DimensionLowered(n))
+            }
             Write::Set(Prop::Override(..)) | Write::Clear(PropKey::Override(..))
                 if kind != Some(Kind::Instance) =>
             {
