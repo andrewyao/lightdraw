@@ -7,6 +7,7 @@ use client::components;
 use client::dimension;
 use client::documents::{self, Documents, Entry, Home, Remembered};
 use client::elevation::Lift;
+use client::file;
 use client::interaction::{Button, Event, Key, Mode, Tool};
 use client::local;
 use client::look::{self, FIELDS};
@@ -18,6 +19,7 @@ use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{DragEvent, Element, KeyboardEvent, PointerEvent, WheelEvent};
 
 use crate::collab::Invite;
@@ -242,6 +244,48 @@ fn NewDocument(error: RwSignal<Option<String>>) -> impl IntoView {
     }
 }
 
+/// Opens a `.lightdraw` file as a new document. The file input has no type
+/// filter: iOS greys out files whose extension it does not know.
+#[component]
+fn Import(error: RwSignal<Option<String>>) -> impl IntoView {
+    let input = NodeRef::<html::Input>::new();
+    let chosen = move |_| {
+        let Some(el) = input.get_untracked() else {
+            return;
+        };
+        let Some(f) = el.files().and_then(|fs| fs.get(0)) else {
+            return;
+        };
+        // So choosing the same file again is a change.
+        el.set_value("");
+        error.set(None);
+        spawn_local(async move {
+            let Ok(buf) = JsFuture::from(f.array_buffer()).await else {
+                error.set(Some("That file could not be read.".into()));
+                return;
+            };
+            match file::import(&js_sys::Uint8Array::new(&buf).to_vec()) {
+                Ok(bytes) => create(file::document_name(&f.name()).into(), bytes, error),
+                Err(why) => error.set(Some(why.to_string())),
+            }
+        });
+    };
+    view! {
+        <input node_ref=input type="file" hidden data-testid="import-file" on:change=chosen/>
+        <button
+            class="import"
+            data-testid="import"
+            on:click=move |_| {
+                if let Some(el) = input.get_untracked() {
+                    el.click();
+                }
+            }
+        >
+            "Import a file\u{2026}"
+        </button>
+    }
+}
+
 /// Create a document, or open one this browser has opened before.
 #[component]
 fn Picker() -> impl IntoView {
@@ -327,6 +371,7 @@ fn Picker() -> impl IntoView {
             <div class="panel">
                 <h2>"lightdraw"</h2>
                 <NewDocument error/>
+                <Import error/>
                 <Show when=move || !docs.with(|d| d.recent().is_empty())>
                     <h4>"Opened in this browser"</h4>
                 </Show>
@@ -580,6 +625,14 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                         None => ().into_any(),
                     }}
                     <Convert sv ui/>
+                    <button
+                        data-testid="export"
+                        title="Download this document as a .lightdraw file"
+                        disabled=move || ui.dimension.get().is_none()
+                        on:click=move |_| sv.with_value(editor::export)
+                    >
+                        "Export"
+                    </button>
                     " · "
                     <span data-testid="gpu-status">{move || ui.gpu.get()}</span>
                     <span class="perf" data-testid="perf">{move || {

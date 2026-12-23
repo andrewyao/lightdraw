@@ -323,6 +323,12 @@ impl Authority {
     }
 }
 
+/// True if `snapshot` was written by a version newer than this one, which
+/// `Authority::restore` refuses.
+pub fn newer(snapshot: &[u8]) -> bool {
+    snapshot.first().is_some_and(|v| *v > wire::VERSION)
+}
+
 /// Bytes `Authority::restore` accepts, holding `doc` and nothing else: no
 /// sequence, no settled batches. Restoring them grants ids above every id
 /// that minted a node in `doc`.
