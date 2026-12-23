@@ -2,14 +2,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use client::camera::{Layout, view_label};
+use client::camera::{Layout, QUAD, Sight};
 use client::components;
+use client::dimension;
 use client::documents::{self, Documents, Entry, Home, Remembered};
 use client::elevation::Lift;
 use client::interaction::{Button, Event, Key, Mode, Tool};
+use client::local;
 use client::look::{self, FIELDS};
 use client::style::{self, Edit, INK, MAX_STROKE_PX, PAPER, Swatch};
-use doc::{Profile, Tip};
+use doc::{Dimension, Profile, Tip};
 use engine::{HoloParams, View};
 use leptos::ev;
 use leptos::html;
@@ -125,7 +127,7 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
     };
     if let Some(v) = view {
         e.prevent_default();
-        act(sv, |ed| ed.view_key(v));
+        act(sv, |ed| ed.dispatch(Event::Key(Key::View(v))));
         return;
     }
     if let Some((t, ..)) = tools().find(|(_, _, k)| k.eq_ignore_ascii_case(&key)) {
@@ -140,8 +142,7 @@ fn on_key(sv: Sv, ui: Ui, e: KeyboardEvent) {
         "]" => act(sv, |ed| ed.lift(Lift::By(1))),
         "[" => act(sv, |ed| ed.lift(Lift::By(-1))),
         "f" | "F" => act(sv, |ed| ed.toggle_floors()),
-        "m" | "M" => act(sv, |ed| ed.toggle_flat()),
-        "q" | "Q" => act(sv, |ed| ed.toggle_quad()),
+        "q" | "Q" => act(sv, |ed| ed.enlarge_active()),
         "PageUp" => {
             e.prevent_default();
             act(sv, |ed| ed.step_floor(true));
@@ -168,21 +169,25 @@ fn go(id: &str) {
     }
 }
 
-/// Adds a document named "Untitled" to this browser's list and returns its id.
-fn create_untitled() -> String {
-    let id = editor::random_id();
-    let mut docs = editor::load_documents();
-    docs.create(&id, UNTITLED, now());
-    editor::save_documents(&docs);
-    crate::usage::track("document_created");
-    id
+/// Stores `bytes` as a new document and opens it. `error` gets the reason
+/// when they cannot be stored.
+fn create(name: String, bytes: Vec<u8>, error: RwSignal<Option<String>>) {
+    error.set(None);
+    spawn_local(async move {
+        match editor::create(&name, &bytes).await {
+            Ok(id) => {
+                crate::usage::track("document_created");
+                go(&id);
+            }
+            Err(why) => error.set(Some(why.into())),
+        }
+    });
 }
 
 const UNTITLED: &str = "Untitled";
 
-/// The document the hash names. With no hash: a new Untitled document on a
-/// first visit, else the document list. Every hash change reloads the page
-/// into the new one.
+/// The document the hash names, or the document list with no hash. Every
+/// hash change reloads the page into the new one.
 #[component]
 pub fn Root() -> impl IntoView {
     let hash = web_sys::window()
@@ -194,16 +199,7 @@ pub fn Root() -> impl IntoView {
         }
     });
     on_cleanup(move || hash_change.remove());
-    let id = documents::id_from_hash(&hash).or_else(|| {
-        editor::load_documents().recent().is_empty().then(|| {
-            let id = create_untitled();
-            // Unlike setting the hash, this fires no hashchange, so no reload.
-            if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
-                let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("#{id}")));
-            }
-            id
-        })
-    });
+    let id = documents::id_from_hash(&hash);
     match id {
         None => view! { <Picker/> }.into_any(),
         Some(id) => {
@@ -221,11 +217,37 @@ pub fn Root() -> impl IntoView {
     }
 }
 
+/// Asks what kind of document to make, and makes it.
+#[component]
+fn NewDocument(error: RwSignal<Option<String>>) -> impl IntoView {
+    let card = move |d: Dimension, id: &'static str, title: &'static str, about: &'static str| {
+        view! {
+            <button
+                class="card"
+                data-testid=id
+                on:click=move |_| create(UNTITLED.into(), local::blank(d), error)
+            >
+                <b>{title}</b>
+                <small>{about}</small>
+            </button>
+        }
+    };
+    view! {
+        <h3>"New document"</h3>
+        <div class="cards">
+            {card(Dimension::Two, "create-2d", "2D", "A blank flat canvas. You can convert it to 3D later.")}
+            {card(Dimension::Three, "create-3d", "3D", "Top, front, right, and 3D views. It can't become 2D.")}
+        </div>
+        {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
+    }
+}
+
 /// Create a document, or open one this browser has opened before.
 #[component]
 fn Picker() -> impl IntoView {
     let docs = RwSignal::new(editor::load_documents());
     let renaming = RwSignal::new(None::<String>);
+    let error = RwSignal::new(None::<String>);
     let change = move |f: &dyn Fn(&mut Documents)| {
         docs.update(|d| f(d));
         editor::save_documents(&docs.get_untracked());
@@ -303,10 +325,8 @@ fn Picker() -> impl IntoView {
     view! {
         <main class="picker" data-testid="picker">
             <div class="panel">
-                <h3>"lightdraw"</h3>
-                <button data-testid="create" on:click=move |_| go(&create_untitled())>
-                    "New document"
-                </button>
+                <h2>"lightdraw"</h2>
+                <NewDocument error/>
                 <Show when=move || !docs.with(|d| d.recent().is_empty())>
                     <h4>"Opened in this browser"</h4>
                 </Show>
@@ -383,6 +403,7 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
     let canvas = NodeRef::<html::Canvas>::new();
     let overlay = NodeRef::<html::Div>::new();
     let started = StoredValue::new(false);
+    let creating = RwSignal::new(false);
 
     Effect::new(move |_| {
         let (Some(el), Some(ov)) = (canvas.get(), overlay.get()) else {
@@ -520,6 +541,7 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                 }
             ></canvas>
             <div node_ref=overlay class="overlay"></div>
+            <PaneButtons sv ui/>
             <TextEditor sv ui/>
             <Toolbar sv ui/>
             <ShapePalette sv ui/>
@@ -528,7 +550,7 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                     <button data-testid="documents" title="Back to the document list" on:click=move |_| go("")>
                         "Documents"
                     </button>
-                    <button data-testid="new-document" title="Start an Untitled document" on:click=move |_| go(&create_untitled())>
+                    <button data-testid="new-document" title="Start a new document" on:click=move |_| creating.set(true)>
                         "New"
                     </button>
                     <DocumentName id=id.clone() label/>
@@ -557,6 +579,7 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
                         .into_any(),
                         None => ().into_any(),
                     }}
+                    <Convert sv ui/>
                     " · "
                     <span data-testid="gpu-status">{move || ui.gpu.get()}</span>
                     <span class="perf" data-testid="perf">{move || {
@@ -588,7 +611,10 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
             <Show when=move || ui.library.get()>
                 <Library sv ui/>
             </Show>
-            <Show when=move || ui.lab.get()>
+            <Show when=move || creating.get()>
+                <NewDialog open=creating/>
+            </Show>
+            <Show when=move || ui.lab.get() && ui.layout.get().deep()>
                 <LookLab ui/>
             </Show>
             <Show when=move || ui.style.get().is_some() || ui.elevation.get().is_some()>
@@ -598,71 +624,132 @@ fn App(id: String, label: String, home: Home, remembered: Remembered) -> impl In
     }
 }
 
+/// The editor's New: the same question as the document list, over the canvas.
+#[component]
+fn NewDialog(open: RwSignal<bool>) -> impl IntoView {
+    let error = RwSignal::new(None::<String>);
+    let keys = window_event_listener(ev::keydown, move |e: KeyboardEvent| {
+        if e.key() == "Escape" {
+            open.set(false);
+        }
+    });
+    on_cleanup(move || keys.remove());
+    view! {
+        <div class="scrim" on:click=move |_| open.set(false)>
+            <div
+                class="panel dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-label="New document"
+                data-testid="new-dialog"
+                on:click=move |e| e.stop_propagation()
+            >
+                <NewDocument error/>
+                <button on:click=move |_| open.set(false)>"Cancel"</button>
+            </div>
+        </div>
+    }
+}
+
+/// Turns a 2D document into a 3D one, after saying it cannot be undone.
+#[component]
+fn Convert(sv: Sv, ui: Ui) -> impl IntoView {
+    let asking = RwSignal::new(false);
+    let two = move || ui.dimension.get() == Some(Dimension::Two);
+    view! {
+        <Show when=two>
+            <Show
+                when=move || asking.get()
+                fallback=move || view! {
+                    <button
+                        data-testid="convert"
+                        title="Give this document depth, for everyone in it"
+                        on:click=move |_| asking.set(true)
+                    >
+                        "Convert to 3D"
+                    </button>
+                }
+            >
+                <span class="confirm">
+                    "Can't be undone. "
+                    <button
+                        data-testid="convert-confirm"
+                        on:click=move |_| act(sv, |ed| ed.convert())
+                    >
+                        "Convert"
+                    </button>
+                    <button on:click=move |_| asking.set(false)>"Cancel"</button>
+                </span>
+            </Show>
+        </Show>
+    }
+}
+
+/// Quad's enlarge buttons, each in its pane's corner nearest the middle, or
+/// the one that shrinks an enlarged pane.
+#[component]
+fn PaneButtons(sv: Sv, ui: Ui) -> impl IntoView {
+    const CORNERS: [&str; 4] = ["top left", "top right", "bottom left", "bottom right"];
+    let button = move |sight: Sight, class: String, label: String, icon: &'static str| {
+        view! {
+            <button
+                class=class
+                data-testid="pane-size"
+                title=format!("{label} (Q)")
+                aria-label=label
+                on:click=move |_| act(sv, |ed| ed.enlarge(sight))
+            >
+                {icon}
+            </button>
+        }
+    };
+    move || match ui.layout.get() {
+        Layout::Sheet => ().into_any(),
+        Layout::Quad { enlarged: None } => QUAD
+            .into_iter()
+            .zip(CORNERS)
+            .map(|(s, corner)| {
+                button(
+                    s,
+                    format!("pane-size {corner}"),
+                    format!("Enlarge {}", s.label()),
+                    "\u{2922}",
+                )
+            })
+            .collect_view()
+            .into_any(),
+        Layout::Quad { enlarged: Some(s) } => button(
+            s,
+            "pane-size all".into(),
+            "Show all four views".into(),
+            "\u{229e}",
+        )
+        .into_any(),
+    }
+}
+
 #[component]
 fn Toolbar(sv: Sv, ui: Ui) -> impl IntoView {
     let key = move |k: Key| move |_| act(sv, |ed| ed.dispatch(Event::Key(k)));
     view! {
         <nav class="toolbar">
-            <div class="group" data-testid="group-view">
-                <span class="caption">"View"</span>
-                <div class="row">
-                    <div class="segmented" data-testid="layout">
+            <Show when=move || ui.layout.get().deep()>
+                <div class="group" data-testid="group-view">
+                    <span class="caption">"View"</span>
+                    <div class="row">
                         <button
-                            class:on=move || ui.layout.get() == Layout::Orbit
-                            data-testid="layout-3d"
-                            title="One 3D view (M switches with 2D)"
-                            on:click=move |_| act(sv, |ed| ed.set_layout(Layout::Orbit))
+                            class:on=move || ui.floor.get().is_some()
+                            title="Prototype B: stacked floors (F, PageUp/PageDown)"
+                            on:click=move |_| act(sv, |ed| ed.toggle_floors())
                         >
-                            "3D"
-                        </button>
-                        <button
-                            class:on=move || matches!(ui.layout.get(), Layout::Flat(_))
-                            data-testid="layout-2d"
-                            title="One flat view (M switches with 3D; 1-5 pick the view)"
-                            on:click=move |_| act(sv, |ed| ed.set_layout(Layout::Flat(ui.flat.get_untracked())))
-                        >
-                            "2D"
-                            <kbd>"M"</kbd>
-                        </button>
-                        <select
-                            data-testid="flat-view"
-                            title="The 2D view (1 Front, 2 Right, 3 Top, 4 Back, 5 Left)"
-                            prop:value=move || view_label(ui.flat.get())
-                            on:change=move |e| {
-                                let label = event_target_value(&e);
-                                if let Some(v) = View::ALL.into_iter().find(|v| view_label(*v) == label) {
-                                    act(sv, |ed| ed.set_layout(Layout::Flat(v)));
-                                }
-                                commit(sv, &e, None);
-                            }
-                        >
-                            {View::ALL
-                                .into_iter()
-                                .map(|v| view! { <option value=view_label(v)>{view_label(v)}</option> })
-                                .collect_view()}
-                        </select>
-                        <button
-                            class:on=move || ui.layout.get() == Layout::Quad
-                            data-testid="layout-quad"
-                            title="Top, 3D, Front, and Right together (Q)"
-                            on:click=move |_| act(sv, |ed| ed.set_layout(Layout::Quad))
-                        >
-                            "Quad"
-                            <kbd>"Q"</kbd>
+                            {move || match ui.floor.get() {
+                                Some(l) => format!("Floors: {l}"),
+                                None => "Floors".into(),
+                            }}
                         </button>
                     </div>
-                    <button
-                        class:on=move || ui.floor.get().is_some()
-                        title="Prototype B: stacked floors (F, PageUp/PageDown)"
-                        on:click=move |_| act(sv, |ed| ed.toggle_floors())
-                    >
-                        {move || match ui.floor.get() {
-                            Some(l) => format!("Floors: {l}"),
-                            None => "Floors".into(),
-                        }}
-                    </button>
                 </div>
-            </div>
+            </Show>
             <div class="group" data-testid="group-edit">
                 <span class="caption">"Edit"</span>
                 <div class="row">
@@ -706,6 +793,7 @@ fn Toolbar(sv: Sv, ui: Ui) -> impl IntoView {
                     </button>
                     <button
                         class:on=move || ui.lab.get()
+                        style:display=move || (!ui.layout.get().deep()).then_some("none")
                         title="Look lab (G)"
                         on:click=move |_| ui.lab.update(|v| *v = !*v)
                     >
@@ -868,11 +956,15 @@ fn Library(sv: Sv, ui: Ui) -> impl IntoView {
             </li>
         }
     };
-    let builtins = components::builtins()
-        .into_iter()
-        .enumerate()
-        .map(|(i, d)| item(format!("builtin:{i}"), d.name))
-        .collect_view();
+    let builtins = move || {
+        let deep = ui.layout.get().deep();
+        components::builtins()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, d)| deep || dimension::flat_def(d))
+            .map(|(i, d)| item(format!("builtin:{i}"), d.name))
+            .collect_view()
+    };
     let room = move || {
         ui.rev.get();
         sv.with_value(|sh| components::room(sh.borrow().doc()))
@@ -962,6 +1054,7 @@ fn StylePanel(sv: Sv, ui: Ui) -> impl IntoView {
     let number = move |e: &leptos::ev::Event| event_target_value(e).parse::<u8>().ok();
     view! {
         <section class="panel style" data-testid="style">
+            <Show when=move || ui.elevation.get().is_some()>
             <label class="slider">
                 <span title="Height above the ground, in cells. [ and ] nudge it.">
                     "Elevation"
@@ -981,6 +1074,7 @@ fn StylePanel(sv: Sv, ui: Ui) -> impl IntoView {
                 />
                 <output>"cells"</output>
             </label>
+            </Show>
             <Show when=move || ui.style.get().is_some()>
             <h3>"Style"</h3>
             <Swatches sv label="Text" palette=INK current=move || now().text edit=Edit::Text/>

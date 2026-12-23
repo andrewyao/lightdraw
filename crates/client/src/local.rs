@@ -2,7 +2,9 @@
 //! `doc::Authority` with the frames a server would relay, so the one
 //! `Replica` is built and acked exactly as it would be online.
 
-use doc::{Authority, Change, Corrupt, Edit, Frame, Reject, Replica, Start, To};
+use doc::{Authority, Change, Corrupt, Dimension, Edit, Frame, Reject, Replica, Start, To};
+
+use crate::dimension;
 
 #[derive(Debug)]
 pub struct LocalRoom {
@@ -91,6 +93,17 @@ impl LocalRoom {
     }
 }
 
+/// The snapshot of a new, blank document.
+pub fn blank(d: Dimension) -> Vec<u8> {
+    let mut room = LocalRoom::restore(None).expect("an empty room");
+    let mut replica = room.join();
+    let page = replica.new_id();
+    let changes = dimension::first_page(replica.doc(), page, d);
+    room.edit(&mut replica, changes)
+        .expect("a first page is valid");
+    room.snapshot()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +118,16 @@ mod tests {
         )
         .expect("a page under ROOT is valid");
         page
+    }
+
+    #[test]
+    fn a_blank_document_opens_with_one_page_and_its_type() {
+        for d in [Dimension::Two, Dimension::Three] {
+            let mut room = LocalRoom::restore(Some(&blank(d))).expect("own snapshot");
+            let rep = room.join();
+            assert_eq!(rep.doc().dimension(), Some(d));
+            assert_eq!(rep.doc().children(NodeId::ROOT).count(), 1);
+        }
     }
 
     #[test]

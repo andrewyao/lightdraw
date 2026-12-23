@@ -4,8 +4,9 @@
 //!   `box` (world cells: x, y, z, w, h, d) or `from`/`to` for connectors,
 //!   and `text`.
 //! - `camera()` the active pane's camera: target, eye, yaw, pitch, distance,
-//!   dimension ("2D" or "3D"), orthographic, plus `layout` ("3D", "2D", or
-//!   "Quad") and the pane's `sight` ("Top", "Front", ..., "3D").
+//!   dimension ("2D" or "3D"), orthographic, plus `layout` ("Sheet", "Quad",
+//!   or "Enlarged") and the pane's `sight` ("Top", "Front", ..., "3D").
+//! - `dimension()` the document's type: "2D", "3D", or null before it loads.
 //! - `panes()` every pane: `sight` and `rect` (x, y, w, h in device pixels).
 //! - `peers()` the other clients: id, cursor, selection size.
 //! - `me()` this client's id, the room, and whether it is online.
@@ -96,9 +97,9 @@ fn camera(sh: &Shared) -> JsValue {
     let ed = sh.borrow();
     let (sight, c, _) = ed.pane();
     let layout = match ed.layout {
-        Layout::Orbit => "3D",
-        Layout::Flat(_) => "2D",
-        Layout::Quad => "Quad",
+        Layout::Sheet => "Sheet",
+        Layout::Quad { enlarged: None } => "Quad",
+        Layout::Quad { enlarged: Some(_) } => "Enlarged",
     };
     let dimension = match sight {
         Sight::Flat(_) => "2D",
@@ -119,6 +120,14 @@ fn camera(sh: &Shared) -> JsValue {
             JsValue::from_bool(c.projection == engine::Projection::Orthographic),
         ),
     ])
+}
+
+fn dimension(sh: &Shared) -> JsValue {
+    match sh.borrow().doc().dimension() {
+        Some(doc::Dimension::Two) => "2D".into(),
+        Some(doc::Dimension::Three) => "3D".into(),
+        None => JsValue::NULL,
+    }
 }
 
 fn panes(sh: &Shared) -> JsValue {
@@ -176,9 +185,10 @@ pub fn install(sh: &Shared) {
         return;
     };
     let hook = Object::new();
-    let getters: [(&str, Getter); 5] = [
+    let getters: [(&str, Getter); 6] = [
         ("occurrences", occurrences),
         ("camera", camera),
+        ("dimension", dimension),
         ("panes", panes),
         ("peers", peers),
         ("me", me),

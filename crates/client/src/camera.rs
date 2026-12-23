@@ -2,7 +2,7 @@
 //! allows any pose; the editor keeps flat views square to their axis and the
 //! 3D view above the floor.
 
-use doc::{CellVec, Face, WorkPlane};
+use doc::{CellVec, Dimension, Face, WorkPlane};
 use engine::{Camera, Projection, Style, View};
 use glam::DVec3;
 use std::f64::consts::FRAC_PI_2;
@@ -63,45 +63,69 @@ pub fn view_label(v: View) -> &'static str {
     }
 }
 
-/// The toolbar's choice of panes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Which panes show. The document's type picks the variant.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Layout {
-    Orbit,
-    Flat(View),
-    /// Third-angle: Top over Front on the left, 3D over Right on the right.
-    Quad,
+    /// A 2D document: the ground from above, and nothing else.
+    #[default]
+    Sheet,
+    /// A 3D document in third-angle order: Top over Front on the left, 3D
+    /// over Right on the right. Or one of those panes filling the canvas.
+    Quad { enlarged: Option<Sight> },
 }
 
-impl Default for Layout {
-    fn default() -> Layout {
-        Layout::Flat(View::Top)
-    }
-}
+/// Quad's panes: top row then bottom row, left to right.
+pub const QUAD: [Sight; 4] = [
+    Sight::Flat(View::Top),
+    Sight::Orbit,
+    Sight::Flat(View::Front),
+    Sight::Flat(View::Right),
+];
 
 impl Layout {
+    pub fn of(d: Option<Dimension>) -> Layout {
+        match d {
+            Some(Dimension::Three) => Layout::Quad { enlarged: None },
+            Some(Dimension::Two) | None => Layout::Sheet,
+        }
+    }
+
     /// Each pane's sight and rect (x, y, width, height in device pixels).
     /// Quad leaves a one pixel gap between panes.
     pub fn panes(self, size: [u32; 2]) -> Vec<(Sight, [u32; 4])> {
         let [w, h] = size.map(|v| v.max(1));
-        match self {
-            Layout::Orbit => vec![(Sight::Orbit, [0, 0, w, h])],
-            Layout::Flat(v) => vec![(Sight::Flat(v), [0, 0, w, h])],
-            Layout::Quad => {
-                let (lw, th) = ((w / 2).max(1), (h / 2).max(1));
-                let (rx, by) = (lw + 1, th + 1);
-                let (rw, bh) = (w.saturating_sub(rx).max(1), h.saturating_sub(by).max(1));
-                vec![
-                    (Sight::Flat(View::Top), [0, 0, lw, th]),
-                    (Sight::Orbit, [rx, 0, rw, th]),
-                    (Sight::Flat(View::Front), [0, by, lw, bh]),
-                    (Sight::Flat(View::Right), [rx, by, rw, bh]),
-                ]
-            }
+        let one = match self {
+            Layout::Sheet => Some(Sight::Flat(View::Top)),
+            Layout::Quad { enlarged } => enlarged,
+        };
+        if let Some(sight) = one {
+            return vec![(sight, [0, 0, w, h])];
         }
+        let (lw, th) = ((w / 2).max(1), (h / 2).max(1));
+        let (rx, by) = (lw + 1, th + 1);
+        let (rw, bh) = (w.saturating_sub(rx).max(1), h.saturating_sub(by).max(1));
+        let rects = [
+            [0, 0, lw, th],
+            [rx, 0, rw, th],
+            [0, by, lw, bh],
+            [rx, by, rw, bh],
+        ];
+        QUAD.into_iter().zip(rects).collect()
     }
 
+    /// The layout of a 3D document.
+    pub fn deep(self) -> bool {
+        self != Layout::Sheet
+    }
+
+    /// True if a pane shows the 3D view.
     pub fn has_orbit(self) -> bool {
-        matches!(self, Layout::Orbit | Layout::Quad)
+        matches!(
+            self,
+            Layout::Quad {
+                enlarged: None | Some(Sight::Orbit)
+            }
+        )
     }
 }
 
@@ -179,14 +203,6 @@ impl Cameras {
         }
     }
 
-    /// The flat views take up where the 3D view looks.
-    pub fn flat_from_orbit(&mut self) {
-        self.flat = Flat {
-            target: self.orbit.target,
-            distance: self.orbit.distance,
-        };
-    }
-
     /// The 3D view keeps its angle and takes up where the flat views look.
     pub fn orbit_from_flat(&mut self) {
         self.orbit.target = self.flat.target;
@@ -253,13 +269,12 @@ mod tests {
     }
 
     #[test]
-    fn a_round_trip_through_a_flat_view_restores_the_3d_angle() {
+    fn converting_opens_the_3d_view_where_the_sheet_looked() {
         let mut cams = Cameras::new(Camera {
             yaw: 0.9,
             pitch: 0.4,
             ..Camera::default()
         });
-        cams.flat_from_orbit();
         cams.apply(Sight::Flat(View::Top), CamOp::Pan([50.0, 0.0]), SIZE);
         let target = cams.flat.target;
         cams.orbit_from_flat();
@@ -293,7 +308,7 @@ mod tests {
 
     #[test]
     fn quad_tiles_the_canvas_in_third_angle_order() {
-        let panes = Layout::Quad.panes([801, 601]);
+        let panes = Layout::of(Some(Dimension::Three)).panes([801, 601]);
         let sights: Vec<Sight> = panes.iter().map(|p| p.0).collect();
         assert_eq!(
             sights,
@@ -314,6 +329,28 @@ mod tests {
                 [401, 301, 400, 300]
             ]
         );
+    }
+
+    #[test]
+    fn a_2d_document_shows_only_the_top_view() {
+        for d in [None, Some(Dimension::Two)] {
+            let layout = Layout::of(d);
+            let whole = [0, 0, 801, 601];
+            assert_eq!(layout.panes([801, 601]), [(Sight::Flat(View::Top), whole)]);
+            assert!(!layout.has_orbit() && !layout.deep());
+        }
+    }
+
+    #[test]
+    fn an_enlarged_pane_fills_the_canvas() {
+        for sight in QUAD {
+            let layout = Layout::Quad {
+                enlarged: Some(sight),
+            };
+            assert_eq!(layout.panes([801, 601]), [(sight, [0, 0, 801, 601])]);
+            assert_eq!(layout.has_orbit(), sight == Sight::Orbit);
+            assert!(layout.deep());
+        }
     }
 
     #[test]
