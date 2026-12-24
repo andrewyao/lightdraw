@@ -77,6 +77,9 @@ struct Shared {
     sql: SqlStorage,
     phase: RefCell<Phase>,
     next_conn: Cell<u64>,
+    /// The deadline the alarm was last pointed at. Forgotten with the
+    /// object's memory: an alarm left from before finds nothing due.
+    alarm: Cell<Option<f64>>,
 }
 
 enum Phase {
@@ -112,6 +115,7 @@ impl DurableObject for Room {
                 sql,
                 phase: RefCell::new(Phase::Idle),
                 next_conn: Cell::new(next_conn),
+                alarm: Cell::new(None),
             }),
         }
     }
@@ -153,6 +157,8 @@ impl DurableObject for Room {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        // It has gone off, so it is no longer set.
+        self.shared.alarm.set(None);
         self.shared.recover();
         self.shared.expire();
         self.shared.settle().await?;
@@ -229,9 +235,9 @@ impl Shared {
                 set_tag(&ws, t.conn, Role::Listen);
             }
         }
-        if let Phase::Idle = *self.phase.borrow()
-            && !self.parked().is_empty()
-        {
+        // Not held while ringing, which changes the phase.
+        let idle = matches!(*self.phase.borrow(), Phase::Idle);
+        if idle && !self.parked().is_empty() {
             self.ring();
         }
     }
@@ -284,10 +290,13 @@ impl Shared {
         self.phase.replace(Phase::Ringing { rung, since: now() });
     }
 
+    /// Forgets them too: a closed socket stays listed until its other end
+    /// answers, and nobody is to be rung for it.
     fn end_parked(&self) {
-        for (ws, ..) in self.parked() {
+        for (ws, conn, _) in self.parked() {
             send(&ws, &Authority::ended());
             close(&ws);
+            set_tag(&ws, conn, Role::New);
         }
     }
 
@@ -494,13 +503,23 @@ impl Shared {
         }
     }
 
-    /// Points the alarm at the next deadline.
+    /// Points the alarm at the next deadline, if that has changed: this runs
+    /// at every message, and each time the alarm is set is billed as a row
+    /// written.
     async fn settle(&self) -> Result<()> {
+        let deadline = self.deadline();
+        if self.alarm.replace(deadline) == deadline {
+            return Ok(());
+        }
         let storage = self.state.storage();
-        match self.deadline() {
+        let settled = match deadline {
             Some(at) => storage.set_alarm((at - now()).max(0.0) as i64).await,
             None => storage.delete_alarm().await,
+        };
+        if settled.is_err() {
+            self.alarm.set(None);
         }
+        settled
     }
 
     /// The room older versions saved here, if any. Unreadable means none.
